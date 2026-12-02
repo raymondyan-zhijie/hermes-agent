@@ -34,7 +34,9 @@ def board(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_schedule_in_core_tool_list():
-    import toolsets
+    # v0.23.6 moved the module; the root toolsets.py is a compat shim that the
+    # isolated test env's strict hermes_agent.compat finder intentionally refuses.
+    from tools import toolsets
     assert "kanban_schedule" in toolsets._HERMES_CORE_TOOLS, \
         "kanban_schedule must ship in the core bundle so orchestrators can reach it"
 
