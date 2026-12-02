@@ -117,9 +117,10 @@ class Pruner:
         unrelated projects' oldest rollback anchors on *every* take.  The take path knows
         exactly one project, so only that project loses a snapshot here; the
         store-wide loop stays in :meth:`enforce_size`, where the maintenance
-        prune runs it deliberately.
+        prune runs it deliberately.  ``gc_pending`` (upstream #138039) keeps a
+        pending rewrite's stale size from dropping another snapshot per take.
         """
-        if cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes:
+        if cap_bytes <= 0 or self.gc_pending() or self.dir_size(self.store) <= cap_bytes:
             return False
         commits = self._commits(ref)
         if len(commits) <= 1:

@@ -67,8 +67,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from utils import env_int
 
-# Pinned name: these lines stay under `hermes logs --component tools`.
-logger = logging.getLogger("tools.checkpoint_manager")
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -506,7 +505,7 @@ def _git_env(
     normalized_working_dir = _normalize_path(working_dir)
     # git child with hand-isolated config env; exact preservation — a HOME
     # rewrite would change which ~/.gitconfig the isolation vars are hiding.
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
 
     env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
     env["GIT_DIR"] = str(store)
@@ -1040,7 +1039,7 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
     # ``git init --bare`` rejects GIT_WORK_TREE, so we can't use _run_git
     # here (which always sets GIT_DIR + GIT_WORK_TREE).  Use a raw
     # subprocess with just the config-isolation env vars.
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
 
     init_env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
     init_env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -1433,7 +1432,7 @@ class CheckpointManager:
 
         Classifies the task's backend at call time (nothing is remembered), so /rollback is
         refused before the first mutation and follows a backend change within the session."""
-        from tools.file_tools_paths import container_backend_for_task
+        from terminal_backends.workspace_paths import container_backend_for_task
         backend = container_backend_for_task(task_id)
         if backend is None:
             return None
@@ -1547,7 +1546,7 @@ class CheckpointManager:
         Never raises — all errors are silently logged. Never in a hosted scope: the working
         directory is the agent's sandbox's, not this host's.
         """
-        from tools.hosted_tool_policy import host_feature_enabled
+        from tools.context import host_feature_enabled
         if not self.enabled or not host_feature_enabled("checkpoints"):
             return False
 
@@ -1761,7 +1760,7 @@ class CheckpointManager:
         ``failed_deletes`` listing paths that could not be removed.
         """
         from agent.checkpoints.pruning import PruneError, store_lock
-        from tools.hosted_tool_policy import host_feature_refusal
+        from tools.context import host_feature_refusal
         if refusal := host_feature_refusal("checkpoints", "Checkpoint restore"):
             return {"success": False, "error": refusal}
 
@@ -1953,6 +1952,9 @@ class CheckpointManager:
                     ["checkout", commit_hash, "--", *checkout_targets],
                     store, abs_dir, timeout=_GIT_TIMEOUT * 2,
                     index_file=index_file,
+                    # Exact names from the plan: read as globs, `a[12].txt` would also
+                    # check out `a1.txt`, the user edit the plan just chose to keep.
+                    extra_env={"GIT_LITERAL_PATHSPECS": "1"},
                 )
         elif selected_paths is not None:
             # Check out exactly the entries inspected above. Re-evaluating
@@ -2482,7 +2484,8 @@ class CheckpointManager:
         shared store was over ``max_total_size_mb``, so one oversized project discarded
         unrelated projects' oldest rollback anchors on every take (silently, with no way
         back).  Only the project being snapshotted loses a snapshot here; the store-wide
-        loop belongs to the maintenance prune.
+        loop belongs to the maintenance prune.  No further size round runs until that
+        prune has reclaimed the last one.
         """
         from agent.checkpoints.pruning import Pruner, PruneError
 
