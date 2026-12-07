@@ -1352,10 +1352,37 @@ def _dir_file_count(path: str, skip: Optional[Set[str]] = None) -> int:
     return count
 
 
+def _hermes_homes() -> Set[Path]:
+    """The Hermes home and every profile home beneath it: never checkpoint projects.
+
+    Both contain the checkpoint store itself and 100k+ entries (2026-12-05: 121,725
+    entries with the store's anchored excludes). A snapshot of one turns every
+    command containing ``2>&1`` — historically misread as a redirect overwrite —
+    into a whole-tree commit, and the store grows by its own tree each time.
+    Profile homes nest under the Hermes home, so derive the root before listing them.
+    """
+    try:
+        active = get_hermes_home().expanduser()
+    except Exception:
+        return set()
+    base = active.parent.parent if active.parent.name == "profiles" else active
+    roots = {base}
+    try:
+        roots.update(p for p in base.glob("profiles/*") if p.is_dir())
+    except OSError:
+        pass
+    try:
+        return {p.resolve() for p in roots}
+    except OSError:
+        return roots
+
+
 def _too_broad(abs_dir: str) -> bool:
-    """``/``, the user's home and every ancestor of it: never a project, always huge."""
+    """``/``, the user's home, its ancestors, and every Hermes/profile home: never a
+    project, always huge (the Hermes homes also contain the checkpoint store itself)."""
     home = Path.home().resolve()
-    return Path(abs_dir) in {Path("/"), home, *home.parents}
+    candidate = Path(abs_dir)
+    return candidate in {Path("/"), home, *home.parents} or candidate in _hermes_homes()
 
 
 def _dir_size_bytes(path: Path) -> int:
