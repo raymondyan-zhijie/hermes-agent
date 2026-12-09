@@ -973,25 +973,6 @@ def restore_primary_runtime(agent) -> bool:
         return loaded if loaded is not None and _matches_primary(loaded) else None
     if _primary_quota_reopened_early(agent, primary_provider, primary_model, _matches_primary, _load_primary_pool):
         agent._rate_limited_until = 0
-        # The provider declared the quota reopened: that outranks a stale persisted bench.
-        try:
-            from agent.billing_cooldown import clear_billing_cooldown
-            primary_api_key = str((rt or {}).get("api_key") or (rt or {}).get("anthropic_api_key") or "")
-            clear_billing_cooldown(primary_provider, primary_runtime_base_url, api_key=primary_api_key)
-        except Exception:
-            logger.debug("shared billing cooldown clear on early reopen failed", exc_info=True)
-
-    # Shared billing cooldown: a sibling session/worker may have benched this account
-    # after our last turn. Stay on fallback instead of restoring into a guaranteed 402.
-    # Runs AFTER the native early-reopen above so a provider-declared reset wins.
-    # Fail open — a broken sidecar must never delay recovery.
-    try:
-        from agent.billing_cooldown import billing_cooldown_remaining
-        primary_api_key = str((rt or {}).get("api_key") or (rt or {}).get("anthropic_api_key") or "")
-        if billing_cooldown_remaining(primary_provider, primary_runtime_base_url, api_key=primary_api_key) is not None:
-            return False
-    except Exception:
-        logger.debug("shared billing cooldown restore gate failed", exc_info=True)
     if getattr(agent, "_rate_limited_until", 0) > hermes_time.deadline_clock():
         return False  # primary still in rate-limit cooldown, stay on fallback
     blocked, prefetched_pool, prefetched = _primary_reset_gate_blocks(
