@@ -35,9 +35,6 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
     _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
 )
-from persistence.sqlite.conversation._store.platform_dedupe import (
-    find_owned_platform_row, gateway_input_owner_of,
-)
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
     _sanitize_surrogates, coerce_epoch, lift_data_use, stamp_message_uid,
@@ -347,12 +344,6 @@ def append_message(
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-        if platform_message_id and not observed:
-            dup = find_owned_platform_row(
-                conn, session_id, platform_message_id,
-                gateway_input_owner_of({"display_metadata": display_metadata}))
-            if dup is not None:
-                return int(dup["id"])
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
         _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
         return msg_id

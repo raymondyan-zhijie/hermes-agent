@@ -12,9 +12,6 @@ from persistence.sqlite.conversation._store.sql_common import _id_chunks, _place
 from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
 from persistence.sqlite.conversation._store.messages import _loaded_view_content
 from persistence.sqlite.conversation._store.messages_sql import _MESSAGE_WRITE_COLUMNS
-from persistence.sqlite.conversation._store.platform_dedupe import (
-    find_owned_platform_row, gateway_input_owner_of,
-)
 from persistence.sqlite.conversation._store.rules import CANONICAL_ROW, DB_ROW_SNAPSHOT, RESTORED_FROM_STORE
 
 
@@ -192,15 +189,6 @@ def resolve_and_repair_transcript_batch(
     inserted_rows: list[dict[str, Any]] = []
     durable_uids = _active_uid_dedupe(conn, session_id, messages)
     for msg in messages:
-        platform_id = (msg.get("platform_message_id") or msg.get("message_id")) if isinstance(msg, dict) else None
-        if platform_id and isinstance(msg, dict) and not msg.get("observed"):
-            dup = find_owned_platform_row(conn, session_id, platform_id, gateway_input_owner_of(msg))
-            if dup is not None:
-                msg["_row_id"] = int(dup["id"])
-                msg["timestamp"] = dup["timestamp"]
-                msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(dup)
-                _restore_row_identity(dup, msg)
-                continue
         existing_row_id = msg.get("_row_id") if isinstance(msg, dict) else None
         role = msg.get("role", "unknown") if isinstance(msg, dict) else "unknown"
         expected = msg.get(DB_ROW_SNAPSHOT) if isinstance(msg, dict) else None
