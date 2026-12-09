@@ -19,7 +19,6 @@ Storage layout (single shared store, git objects deduplicated across projects)
             refs/hermes/<hash16>        — per-project branch tip
             indexes/<hash16>            — per-project git index
             projects/<hash16>.json      — {workdir, created_at, last_touch}
-            snapshot-state/<hash16>.json — last snapshot outcome (ok/code/detail)
             info/exclude                — default excludes (shared)
         .last_prune                     — auto-prune idempotency marker
         legacy-<timestamp>/             — archived pre-v2 per-project shadow
@@ -63,7 +62,7 @@ from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Optional
 
 from utils import env_int
 
@@ -87,7 +86,6 @@ TAKEN_AT_TRAILER = "Hermes-Taken-At"
 _INDEXES_DIRNAME = "indexes"
 _PROJECTS_DIRNAME = "projects"
 _LEDGERS_DIRNAME = "ledgers"
-_SNAPSHOT_STATE_DIRNAME = "snapshot-state"
 _LEGACY_PREFIX = "legacy-"
 _PRUNE_MARKER_NAME = ".last_prune"
 
@@ -164,29 +162,8 @@ DEFAULT_EXCLUDES = [
 # Git subprocess timeout (seconds).
 _GIT_TIMEOUT: int = max(10, min(60, env_int("HERMES_CHECKPOINT_TIMEOUT", 30)))
 
-# Staging budget (seconds) for ``git add -A`` — the one git step whose cost grows
-# with the tree instead of with the plumbing around it.  ``_GIT_TIMEOUT`` stays
-# clamped so a cheap call can never hold a turn for minutes, but that same 60 s
-# ceiling is structurally too small for the first snapshot of a large project:
-# 19,992 files / 3.2 GB measured 30.9 s of pure hashing *before* any write
-# amplification, so a cold object DB exceeds it every time rather than
-# occasionally.  Applies to the staging call only.
-_GIT_STAGE_TIMEOUT: int = max(10, min(600, env_int("HERMES_CHECKPOINT_STAGE_TIMEOUT", 180)))
-
-# A leftover ``<index>.lock`` older than this, with no live holder, is removed
-# once and the stage retried.  Git writes ``<GIT_INDEX_FILE>.lock`` and renames it
-# into place at the end, so a stage that its own timeout kills leaves the lock
-# behind and every later add in that project fails with
-# ``fatal: Unable to create '<index>.lock': File exists`` (rc=128) — forever, and
-# on the gateway path silently.  ``--ignore-errors`` does not soften it: the lock
-# is fatal before any entry is read (measured, git 2.53).
-_STALE_LOCK_AGE_S: int = max(0, env_int("HERMES_CHECKPOINT_STALE_LOCK_AGE", 30))
-
-# Max entries to snapshot — skip huge directories to avoid slowdowns.  The count
-# comes from ``_dir_file_count`` (``rglob('*')``), so it includes directories, and
-# it is overridable per host because a working tree can legitimately outgrow a
-# constant: the skip writes no snapshot at all.
-_MAX_FILES: int = max(100, env_int("HERMES_CHECKPOINT_MAX_ENTRIES", 50_000))
+# Max files to snapshot — skip huge directories to avoid slowdowns.
+_MAX_FILES = 50_000
 
 # Valid git commit hash pattern: 4–40 hex chars (short or full SHA-1/SHA-256).
 _COMMIT_HASH_RE = re.compile(r'^[0-9a-fA-F]{4,64}$')
@@ -274,78 +251,17 @@ def _store_pathspecs(base: Path, working_dir) -> list[str]:
     return [rel.as_posix(), lock.as_posix()]
 
 
-def _nested_head_unborn(repo_dir: str) -> bool:
-    """True when *repo_dir* is a nested git repo whose HEAD has no commit yet.
-
-    ``git add -A`` fails with rc=128 on such a repo (``<dir>/ does not have a
-    commit checked out``). A nested repo that *has* a commit is staged as a
-    gitlink by design (the v0.23.0 contract) and must not be excluded.
-    """
-    git = resolve_usable_git(os.environ)
-    if git is None:
-        return False
-    try:
-        done = subprocess.run(
-            [git, "-C", repo_dir, "rev-parse", "--verify", "--quiet", "HEAD"],
-            capture_output=True, timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode != 0
-
-
-def _nested_repo_roots(working_dir) -> list[str]:
-    """Relative POSIX paths of nested repos with an unborn HEAD under the workspace.
-
-    Only unborn-HEAD nested repos need excluding: ``git add -A`` dies on them
-    (``<dir>/ does not have a commit checked out``, rc=128) — e2e fixtures under
-    ``kanban/attachments/**`` do this, and it kills the whole project's snapshot.
-    A nested repo that has a commit is captured as a gitlink (the v0.23.0
-    contract), so excluding it would lose snapshot content.
-    """
-    root = os.path.normpath(str(_normalize_path(working_dir)))
-    found: list[str] = []
-    try:
-        for dirpath, dirnames, _files in os.walk(root):
-            if os.path.normpath(dirpath) != root and ".git" in dirnames:
-                if _nested_head_unborn(dirpath):
-                    found.append(os.path.relpath(dirpath, root).replace(os.sep, "/"))
-                dirnames[:] = []
-                continue
-            dirnames[:] = [
-                d for d in dirnames if d not in (".git", ".hg", ".svn", ".worktrees")
-            ]
-    except OSError:
-        return []
-    return found
-
-
 def _stage_all_args(base: Path, working_dir) -> list[str]:
-    """``git add -A`` that stages neither the checkpoint base nor nested repos.
+    """``git add -A`` that never stages the checkpoint base itself.
 
     With HERMES_HOME (or a profile home) as the working directory the store sits inside
     the snapshotted tree: every snapshot then staged the previous one's packfiles and
     index, the store grew by about its own size per checkpoint, and the eventual
     ``add -A`` timeout left ``indexes/<hash>.lock`` behind. Exclude the base and its
     ``store_lock`` file by pathspec, which works at any nesting depth without rewriting
-    the store's ``info/exclude``. Nested repos are excluded for the reason in
-    :func:`_nested_repo_roots`, minus the ones the project already ignores — naming an
-    ignored path makes ``git add`` exit non-zero with the ignored-paths advisory.
+    the store's ``info/exclude``.
     """
-    specs: list[str] = [
-        *_store_pathspecs(base, working_dir),
-        *_nested_repo_roots(working_dir),
-    ]
-    if specs:
-        # Naming an ignored path makes `git add` exit non-zero with the
-        # ignored-paths advisory, even though the path is outside the commit
-        # anyway. Drop those specs (same convention as the oversize pre-filter).
-        ignored = _ignored_paths(base / _STORE_DIRNAME, working_dir, specs)
-        if ignored:
-            specs = [p for p in specs if p not in ignored]
-    if not specs:
-        return ["add", "-A"]
-    return ["add", "-A", "--", *(f":(exclude){p}" for p in specs)]
+    return ["add", "-A", *_exclude_store_args(base, working_dir)]
 
 
 def _exclude_store_args(base: Path, working_dir) -> list[str]:
@@ -398,11 +314,6 @@ def _unstage_excluded(store: Path, working_dir, index_file: Path) -> bool:
 
 def _ledger_path(store: Path, dir_hash: str) -> Path:
     return store / _LEDGERS_DIRNAME / f"{dir_hash}.json"
-
-
-def _snapshot_state_path(store: Path, dir_hash: str) -> Path:
-    """Per-project last-snapshot outcome, written for read-only probes."""
-    return store / _SNAPSHOT_STATE_DIRNAME / f"{dir_hash}.json"
 
 
 def _hash_file(path: Path) -> Optional[str]:
@@ -605,351 +516,6 @@ def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[in
     return out if ok else ""
 
 
-# ``git add`` complaints that are entry-level (one path) rather than fatal to the
-# project.  ``--ignore-errors`` still exits non-zero for them but writes the
-# index, so a snapshot with those entries skipped is usable.
-_ENTRY_LEVEL_ADD_ERR_RE = re.compile(
-    r"^error: (?:open\(|unable to (?:index|stat) |\S+ does not have a commit checked out$)"
-)
-# 结构性命中判据（v3b-R1 + R1′ 引号段感知）：一条 git 消息通常占一行。若同一行里在
-# 消息边界（行首 / ';' / '|'）之后出现第 2 个消息令牌，则该行是拼接产物 ⇒ 整项 fail-closed。
-# 令牌表沿用本文件既有口径（与 `_COMPLAINT_LINE_RE` 同族，大小写不敏感）。
-# 只按「消息边界 + 令牌」判，不枚举毒词 ⇒ 不漏防表外措辞。
-#
-# R1′（kimi-Q8 引号盲区修）：令牌只在**引号段之外**计数。git 把路径名放在引号里
-# —— `error: open("<path>")`（双引号 C-style）、`error: unable to index file '<path>'`
-# 与 `error: '<path>' does not have a commit checked out`（单引号）—— 而路径名是本判据
-# 唯一不掌控的输入：文件名合法地含 `; fatal: `（实测 git 2.53：`a; fatal: b.txt` 可
-# add 可 commit）。git 打印 `error: open("a; fatal: b.txt"): Permission denied`，段内
-# 那个 `; fatal:` 落在引号段内、并不是第二条消息；按原口径却被数成第 2 个令牌 ⇒
-# 整项判非条目级 ⇒ 该工作区**新快照静默全停**（fail-closed 向，非误拍）。
-# 屏蔽引号段后再计数 ⇒ 该行恢复为条目级。
-#
-# 方向性（不得引入 fail-open）：
-#   ① 与 `open(`/`unable to …` 同型的**拼接**仍须判非条目级 —— 引号按「同类型、就近成对」
-#      匹配：`error: open("a"): Permission denied; fatal: …` 中 `; fatal:` 落在成对引号
-#      之外 ⇒ 照旧数到 2 个令牌 ⇒ fail-closed（实测 G1/G2/Q1/Q2 全部保持）。
-#   ② **未闭合**的引号一律不屏蔽（整行照原样计数）；路径名内插入引号会打断配对 ⇒ 其后
-#      内容照常计数。故「引号藏毒」不能借屏蔽蒙混过关。
-_MSG_TOKEN_BOUNDARY_RE = re.compile(
-    r"(?i)(?:^|;\s*|\|\s*)(?:error|fatal|warning|usage|bug):"
-)
-
-
-def _outside_quotes(line: str) -> str:
-    """*line* 里 git 引号包裹的路径段被空格屏蔽掉后的文本（R1′ 用）。
-
-    git 只在少数几种消息里给路径加引号，本判据不去枚举那几种消息（那会把 R1 退回
-    「枚举措辞」的旧病），而是按**引号本身的配对**屏蔽：自左向右扫，遇到 `"` 或 `'`
-    就与**同类型的下一个**该字符成对，中间内容一律屏蔽。
-
-    「就近成对」而非「贪心到最后一个」是刻意的：路径名内若嵌了同类引号（`q"uote`），
-    配对会被打断，其后内容（可能含 `; fatal: `）照常参与计数 ⇒ 拼接产物仍然 fail-closed。
-    整行里任一同类型引号找不到配对 ⇒ 原样返回整行（不屏蔽任何内容）—— 未闭合引号绝不
-    允许把消息令牌藏起来。
-    """
-    spans: List[Tuple[int, int]] = []
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if ch != '"' and ch != "'":
-            i += 1
-            continue
-        end = line.find(ch, i + 1)
-        if end == -1:
-            return line  # 未闭合 ⇒ 不屏蔽（fail-closed）
-        spans.append((i, end + 1))
-        i = end + 1
-    if not spans:
-        return line
-    out = list(line)
-    for start, end in spans:
-        for k in range(start, end):
-            out[k] = " "
-    return "".join(out)
-
-
-_BENIGN_ADD_ERR = "working directory not found"
-
-# ``git add`` prints this advisory and exits 1 when the pathspec *names* a path a
-# .gitignore already ignores — including when the name arrives as an
-# ``:(exclude,literal)`` entry, which is exactly how the pre-stage size filter is
-# built.  It is not a stage failure: the other entries are staged and the index is
-# written (measured, git 2.53).  Unrecognised, it turned one ignored oversize file
-# into ``git_add_failed`` for the whole project, whose snapshots then stopped
-# entirely while the log said only "ignored by one of your .gitignore files".
-_IGNORED_PATHS_ADVICE_RE = re.compile(
-    r"^The following paths are ignored by one of your \.gitignore files:"
-)
-_IGNORED_ADVICE_HINT_RE = re.compile(r"^hint: ")
-# A line git prints as a complaint rather than as one of the advisory's path
-# lines.  Such a line always ends the advisory's path run — and it must: with
-# ``advice.addIgnoredFile`` false git prints the header and the path lines and
-# **no** ``hint:`` lines at all, so a run that only ended on ``hint:``/EOF would
-# swallow a genuine failure printed after the advisory (a corrupted object DB, a
-# full disk) and report the project as partially snapshotted.
-# A file whose *name* starts with ``error:``/``fatal:`` is therefore read as a
-# complaint instead of as an ignored path: the stage then stays fail-closed, which
-# is the safe direction (no wrong snapshot; the pre-stage filter in
-# :meth:`_oversize_paths_for_staging` is what removes the advisory in the first place).
-_COMPLAINT_LINE_RE = re.compile(r"^(?:error|fatal|warning|usage|BUG):")
-
-# （乙取向 · 2026-10-12）git 的**通知行**：``warning:`` 前缀（如嵌套仓
-# ``warning: adding embedded git repository: <dir>``）与 ``hint:`` 前缀（其
-# 配套建议块）。它们描述的是"git 照常完成了什么"，不是 stage 失败的原因：
-# 嵌套仓本身仍被加入 index（gitlink），快照可用。把它们计入 complaints 会让
-# ``_stage_partial`` 的行首锚定正则必然不匹配 ⇒ 整项 False ⇒ 快照全停——
-# 这是真实缺陷（10:15 对含 gtest1–4 嵌套仓的 take 全停，见母卡 t_9f4b5694）。
-# 判据沿用既有口径：**行首前缀**即通知，不看路径内容。行内出现第 2 个消息
-# 令牌（``;``/``|`` 拼接）时仍 fail-closed —— 与 ``_MSG_TOKEN_BOUNDARY_RE``
-# 同一道护栏，防通知行被嫁接致命消息。
-_GIT_NOTICE_LINE_RE = re.compile(r"^(?:warning|hint):")
-# 通知行的行内拼接护栏：``;``/``|`` 边界之后出现第 2 个消息令牌 ⇒ 该行是
-# 嫁接产物（通知行 + 致命消息拼接），保留为 complaint ⇒ fail-closed。
-_MSG_MIDLINE_TOKEN_RE = re.compile(
-    r"(?i)(?:;\s*|\|\s*)(?:error|fatal|warning|usage|bug):"
-)
-
-
-def _index_lock_blocked(stderr: str) -> bool:
-    """Whether a stage failure is the ``<index>.lock: File exists`` dead end.
-
-    Matched on git's own wording rather than on a filename: the lock lives at
-    ``store/indexes/<hash>.lock``, so searching for the literal ``index.lock``
-    never matches the real message.
-    """
-    text = stderr or ""
-    return bool(re.search(r"Unable to create .*\.lock", text)) and bool(
-        re.search(r"File exists", text)
-    )
-
-
-# ── D2（2026-11-25 卡 t_766d2493）：易变根目录不建快照 ────────────────
-# 任何一次工具调用 cwd=/tmp 写文件都会注册项目并开拍（实测 /tmp 幻影项目：
-# 6,642 文件 / 16 提交 / 60 MiB），且会把 root 属主的 systemd-private-* 等
-# 瞬态件带进 fail-closed。这些目录没有回滚价值。
-# /run/media 是真实挂载（U 盘/移动盘），不是易变根，必须排除在外。
-_VOLATILE_ROOTS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"), Path("/run"))
-_VOLATILE_EXCEPTIONS = (Path("/run/media"),)
-
-
-def _is_volatile_root(working_dir: str) -> bool:
-    """Whether *working_dir* lives under a throwaway root (never snapshot).
-
-    ``HERMES_CHECKPOINT_ALLOW_VOLATILE_ROOTS=1`` disables the skip for test and
-    maintenance runs that intentionally use a temporary directory; production
-    never sets it.
-    """
-    if os.environ.get("HERMES_CHECKPOINT_ALLOW_VOLATILE_ROOTS", "").strip().lower() in {"1", "true", "yes"}:
-        return False
-    try:
-        path = Path(working_dir).resolve()
-    except OSError:
-        return False
-    for root in _VOLATILE_ROOTS:
-        if path == root or path.is_relative_to(root):
-            if any(path == exc or path.is_relative_to(exc) for exc in _VOLATILE_EXCEPTIONS):
-                return False
-            return True
-    return False
-
-
-def _parse_stage_stderr(stderr: str) -> Tuple[List[str], List[str]]:
-    """Split failed ``git add`` stderr into (complaints, ignored-path names).
-
-    The ignored-paths advisory is consumed whole — its header, the path lines it
-    lists, then git's own ``hint:`` lines — so a genuine error printed next to it
-    is still returned as a complaint.  Matching on git's wording rather than on
-    any path keeps every other message in the fail-closed set.
-
-    The path-line run ends at the first line that is not a path: a ``hint:`` line,
-    a complaint (``error:``/``fatal:``/…), or the end of the message.  Ending it on
-    ``hint:`` alone would be a failure-open hole — ``advice.addIgnoredFile=false``
-    (settable in the store's own config, which ``_git_env`` does not mask) makes
-    git print the header and the paths with **no** hint lines, and everything
-    printed after the advisory would then be read as ignored paths.
-    """
-    # NOTE (measured, git 2.53): the advisory's path lines are git's own
-    # short-form pathspec echo — for a path that is ignored, that is the plain
-    # relative path (no ``:(exclude,literal)`` prefix, no leading ``./``), which is
-    # what :meth:`_oversize_paths_for_staging` names in the pathspec.
-    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    complaints: List[str] = []
-    ignored: List[str] = []
-    index = 0
-    while index < len(lines):
-        if _IGNORED_PATHS_ADVICE_RE.match(lines[index]):
-            index += 1
-            while index < len(lines) and not (
-                _IGNORED_ADVICE_HINT_RE.match(lines[index])
-                or _COMPLAINT_LINE_RE.match(lines[index])
-            ):
-                if lines[index] not in ignored:
-                    ignored.append(lines[index])  # paths: ignored, not staged
-                index += 1
-            while index < len(lines) and _IGNORED_ADVICE_HINT_RE.match(lines[index]):
-                index += 1  # "Use -f …" / "Disable this message …"
-            continue
-        # （乙取向）git 通知行（``warning:``/``hint:`` 前缀）不是 complaint：
-        # 嵌套仓仍被加入 index，快照可用。行内拼接第 2 个消息令牌
-        # （``;``/``|`` 边界后出现 ``error:``/``fatal:`` 等）时仍保留为
-        # complaint ⇒ fail-closed（与 `_MSG_TOKEN_BOUNDARY_RE` 同一道护栏）。
-        if _GIT_NOTICE_LINE_RE.match(lines[index]):
-            if _MSG_MIDLINE_TOKEN_RE.search(lines[index]):
-                complaints.append(lines[index])
-            index += 1
-            continue
-        complaints.append(lines[index])
-        index += 1
-    return complaints, ignored
-
-
-def _stage_partial(stderr: str) -> bool:
-    """Whether a stage skipped only entry-level problems.
-
-    Every complaint has to be entry-level: a broken object DB, a full disk or a
-    bad pathspec must keep the stage failing closed.  The ignored-paths advisory
-    is not a complaint (see :func:`_parse_stage_stderr`): an ignored path is
-    outside the commit by design, and git still stages every other entry when it
-    prints that advisory (measured, git 2.53), so the snapshot is partial rather
-    than failed.  An advisory alongside a real complaint is not tolerated.
-    """
-    complaints, ignored = _parse_stage_stderr(stderr)
-    if not complaints:
-        return bool(ignored)
-    return all(
-        _ENTRY_LEVEL_ADD_ERR_RE.match(line)
-        and len(_MSG_TOKEN_BOUNDARY_RE.findall(_outside_quotes(line))) < 2
-        for line in complaints
-    )
-
-
-# ── D1（2026-11-25 卡 t_766d2493）：rc=128 `fatal: unable to stat` 重试一次 ──
-# 成因：git add 枚举后文件被 rename/删除（cron .tmp、心跳原子写）⇒ rc=128，
-# 整项目 fail-closed。实测 4 笔/24h。只认该精确消息，且行内拼接第 2 个消息
-# 令牌（引号外）时不重试 —— 与 _stage_partial 同一道 fail-closed 护栏。
-_TRANSIENT_STAT_RE = re.compile(r"^fatal: unable to stat ", re.M)
-
-
-def _transient_stat_failure(stderr: str) -> bool:
-    """Whether *stderr* is the rename/remove race that a single retry clears."""
-    text = stderr or ""
-    if not _TRANSIENT_STAT_RE.search(text):
-        return False
-    for line in text.splitlines():
-        if "fatal: unable to stat " not in line:
-            continue
-        if len(_MSG_TOKEN_BOUNDARY_RE.findall(_outside_quotes(line))) >= 2:
-            return False
-    return True
-
-
-def _skipped_entries(stderr: str) -> List[str]:
-    """The paths a tolerated stage problem left out, for the warning."""
-    out: List[str] = []
-    for line in (stderr or "").splitlines():
-        match = (
-            re.search(r"open\(\"(.*?)\"\)", line)
-            or re.search(r"unable to stat '(.*?)'", line)
-            or re.search(r"error: '(.*)' does not have a commit checked out", line)
-        )
-        if match and match.group(1) not in out:
-            out.append(match.group(1))
-    for rel in _parse_stage_stderr(stderr)[1]:
-        if rel not in out:
-            out.append(rel)
-    return out
-
-
-def _ignored_paths(store: Path, working_dir: str, rel_paths: List[str]) -> Set[str]:
-    """The subset of *rel_paths* the project's ignore rules already exclude.
-
-    The pre-stage size filter hands oversize paths to ``git add`` as
-    ``:(exclude,literal)`` entries.  Git takes that for a path it would otherwise
-    add, but exits **1** printing the ignored-paths advisory when the path is
-    already ignored — so such a path must not be named in the pathspec at all.
-    It is out of the commit either way, so dropping it from the list leaves the
-    snapshot identical and removes the failure.
-
-    ``git check-ignore`` exits 0 when at least one argument matched the ignore
-    rules and 1 when none did; any other outcome (git missing, timeout, usage
-    error) means the answer is unknown, so nothing is dropped and the caller
-    keeps its fail-closed behaviour.  Paths are passed as arguments, not on stdin:
-    ``-z`` is stdin-only in git, and ``_run_git`` feeds git an empty stdin.
-    """
-    if not rel_paths:
-        return set()
-    ok, out, err = _run_git(
-        # ``core.quotePath=false``：git 默认把非 ASCII 路径名 C-quote（\345\210\235…），
-        # 返回值与传入的字面 rel 路径永不相等 ⇒ 该「已被忽略」的路径仍被写进
-        # ``:(exclude,literal)`` pathspec，``git add`` 就以 rc=1 打 ignored-paths 警告
-        # 结束（2026-10-31 实测：非 ASCII 的 mp4 每次快照都进 pathspec）。
-        ["-c", "core.quotePath=false", "check-ignore", "--", *rel_paths],
-        store, working_dir,
-        allowed_returncodes={1},
-    )
-    if not ok:
-        if err:
-            logger.debug(
-                "Checkpoint: check-ignore unavailable for %s, keeping every oversize "
-                "path in the pathspec: %s", working_dir, err,
-            )
-        return set()
-    return {line.strip() for line in out.splitlines() if line.strip()}
-
-
-def _lock_holder_visible(lock_path: Path) -> bool:
-    """Whether any process this user can inspect holds *lock_path* open.
-
-    ``/proc/<pid>/fd`` is readable for this user's own processes, and they are the
-    only ones that stage into this user's store.  When ``/proc`` is unavailable
-    (non-Linux host) or cannot be walked, the answer is "held": an unverifiable
-    lock is left alone rather than deleted on a guess.
-    """
-    target = str(lock_path)
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return True
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return True
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            fds = list((entry / "fd").iterdir())
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                if os.readlink(fd) == target:
-                    return True
-            except OSError:
-                continue
-    return False
-
-
-def _removable_stale_lock(index_file: Path) -> Optional[Path]:
-    """The stale ``<index>.lock`` blocking *index_file*, when it is safe to delete.
-
-    Both conditions must hold.  Age alone would delete a live writer's lock — an
-    add over a large tree legitimately holds it for minutes; holder detection
-    alone would delete the lock a just-killed stage left a moment ago and race
-    the writer that is about to take it.  ``None`` means leave the lock alone.
-    """
-    lock = Path(str(index_file) + ".lock")
-    try:
-        age = time.time() - lock.stat().st_mtime
-    except OSError:
-        return None
-    if age < _STALE_LOCK_AGE_S:
-        return None
-    if _lock_holder_visible(lock):
-        return None
-    return lock
-
-
 def _ref_tip(store: Path, working_dir: str, ref: str) -> Optional[str]:
     """Commit sha at ``ref``, or None when the ref does not exist yet."""
     return _git_out(["rev-parse", "--verify", ref + "^{commit}"], store, working_dir, {128}) or None
@@ -1083,28 +649,9 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
 
 
 def _write_default_excludes(store: Path) -> None:
-    """(Re)write the store's ``info/exclude``, preserving local additions.
-
-    Host-custom: this store's exclude file carries local lines (``/installs/``,
-    ``/cache/``, ``*.bundle`` …) that keep HERMES_HOME snapshots viable.  A plain
-    rewrite to :data:`DEFAULT_EXCLUDES` (upstream's version) would drop them and
-    pull gigabytes back into the next snapshot, so merge instead: keep existing
-    lines in order, append only the defaults that are missing.
-    """
+    """(Re)write the store's ``info/exclude`` when it differs from :data:`DEFAULT_EXCLUDES`."""
     exclude = store / "info" / "exclude"
-    existing: List[str] = []
-    try:
-        if exclude.is_file():
-            existing = exclude.read_text(encoding="utf-8-sig").splitlines()
-    except OSError:
-        existing = []
-    present = set(existing)
-    merged = list(existing)
-    for pattern in DEFAULT_EXCLUDES:
-        if pattern not in present:
-            merged.append(pattern)
-            present.add(pattern)
-    text = "\n".join(merged) + "\n"
+    text = "\n".join(DEFAULT_EXCLUDES) + "\n"
     try:
         if exclude.is_file() and exclude.read_text(encoding="utf-8-sig") == text:
             return
@@ -1149,8 +696,6 @@ def _volume_evidence(workdir: Path) -> dict:
 
 def _register_project(store: Path, working_dir: str) -> None:
     """Create or update ``projects/<hash>.json`` with workdir + timestamps."""
-    if _is_volatile_root(working_dir):
-        return
     dir_hash = _project_hash(working_dir)
     meta_path = _project_meta_path(store, dir_hash)
     now = time.time()
@@ -1267,46 +812,9 @@ def _pre_v2_shadow_repos(base: Path) -> list[dict]:
     return out
 
 
-def _count_skip_names(store: Path) -> Set[str]:
-    """First-level subtrees the project's ignore rules exclude wholesale.
-
-    The ceiling bounds the *snapshot*, but the count must still agree with what
-    the store's ``info/exclude`` keeps out: anchored directory patterns
-    (``/installs/``, ``/cache/`` …) name a whole first-level subtree, so counting
-    them can only refuse a tree that would have fit.  A glob (``*.log``) or a
-    nested path (``/profiles/*/cron/output/``) says nothing about a whole
-    first-level subtree, and guessing there would undercount a real tree — the
-    guard's failure mode must stay "refuse", never "silently snapshot less than
-    asked".
-    """
-    names: Set[str] = set()
-    for pat in DEFAULT_EXCLUDES:
-        if pat.endswith("/") and not any(ch in pat for ch in "*?["):
-            names.add(pat.rstrip("/"))
-    try:
-        text = (store / "info" / "exclude").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return names
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or any(ch in s for ch in "*?["):
-            continue
-        if s.startswith("/") and s.endswith("/") and s.count("/") == 2:
-            names.add(s.strip("/"))
-    return names
-
-
-def _dir_file_count(path: str, skip: Optional[Set[str]] = None) -> int:
-    """Count checkpoint entries, pruning default excludes.
-
-    Host-custom hybrid (C 案 + v0.23.0): upstream's os.walk prunes the default
-    excludes at any depth; this variant also counts retained directory entries
-    (the ceiling has always been read against entries) and leaves out ``skip``
-    names first-level subtrees (the store's own anchored excludes).  Returns at
-    most ``_MAX_FILES + 1``.
-    """
+def _dir_file_count(path: str) -> int:
+    """Count checkpoint candidates, pruning the default excludes."""
     count = 0
-    skip = skip or set()
     try:
         root = _normalize_path(path)
         if not root.is_dir():
@@ -1322,11 +830,8 @@ def _dir_file_count(path: str, skip: Optional[Set[str]] = None) -> int:
         for current_dir, directory_names, file_names in os.walk(
             root, followlinks=False
         ):
-            at_root = Path(current_dir) == root
             retained_directories = []
             for name in directory_names:
-                if at_root and name in skip:
-                    continue
                 candidate = Path(current_dir) / name
                 if candidate.is_symlink():
                     if not any(fnmatch.fnmatchcase(name, p) for p in file_patterns):
@@ -1336,7 +841,6 @@ def _dir_file_count(path: str, skip: Optional[Set[str]] = None) -> int:
                     fnmatch.fnmatchcase(name, p) for p in directory_patterns + file_patterns
                 ):
                     retained_directories.append(name)
-                    count += 1
                 if count > _MAX_FILES:
                     return count
             directory_names[:] = retained_directories
@@ -1352,37 +856,10 @@ def _dir_file_count(path: str, skip: Optional[Set[str]] = None) -> int:
     return count
 
 
-def _hermes_homes() -> Set[Path]:
-    """The Hermes home and every profile home beneath it: never checkpoint projects.
-
-    Both contain the checkpoint store itself and 100k+ entries (2026-12-05: 121,725
-    entries with the store's anchored excludes). A snapshot of one turns every
-    command containing ``2>&1`` — historically misread as a redirect overwrite —
-    into a whole-tree commit, and the store grows by its own tree each time.
-    Profile homes nest under the Hermes home, so derive the root before listing them.
-    """
-    try:
-        active = get_hermes_home().expanduser()
-    except Exception:
-        return set()
-    base = active.parent.parent if active.parent.name == "profiles" else active
-    roots = {base}
-    try:
-        roots.update(p for p in base.glob("profiles/*") if p.is_dir())
-    except OSError:
-        pass
-    try:
-        return {p.resolve() for p in roots}
-    except OSError:
-        return roots
-
-
 def _too_broad(abs_dir: str) -> bool:
-    """``/``, the user's home, its ancestors, and every Hermes/profile home: never a
-    project, always huge (the Hermes homes also contain the checkpoint store itself)."""
+    """``/``, the user's home and every ancestor of it: never a project, always huge."""
     home = Path.home().resolve()
-    candidate = Path(abs_dir)
-    return candidate in {Path("/"), home, *home.parents} or candidate in _hermes_homes()
+    return Path(abs_dir) in {Path("/"), home, *home.parents}
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -1438,13 +915,6 @@ class CheckpointManager:
         self.max_total_size_mb = max(0, int(max_total_size_mb))
         self.max_file_size_mb = max(0, int(max_file_size_mb))
         self._checkpointed_dirs: set[str] = set()
-        # (project, failure code) pairs already reported at WARNING this session —
-        # a permanently failing project must be visible without spamming a line
-        # per write.
-        self._warned_snapshot_problems: set[tuple[str, str]] = set()
-        # One report per process for "the whole store is over its budget": the
-        # condition is host-wide, so warning per take would drown the log.
-        self._warned_store_over_cap = False
 
     # ------------------------------------------------------------------
     # Turn lifecycle
@@ -1523,7 +993,7 @@ class CheckpointManager:
 
         # Stage the current tree so the name-only diff sees new files too.
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_STAGE_TIMEOUT, index_file=index_file)
+                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
         ok, names_out, err = _run_git(
             ["diff", "--name-only", "-z", commit_hash, "--cached",
              *_exclude_store_args(store.parent, abs_dir)],
@@ -1707,7 +1177,7 @@ class CheckpointManager:
 
         # Stage current state into the per-project index to compare.
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
-                 timeout=_GIT_STAGE_TIMEOUT, index_file=index_file)
+                 timeout=_GIT_TIMEOUT * 2, index_file=index_file)
 
         # A checkpoint taken before the store was excluded may still contain it; never
         # report the store as a change against such a checkpoint.
@@ -2079,121 +1549,9 @@ class CheckpointManager:
     # Internal
     # ------------------------------------------------------------------
 
-    def _stage(self, store: Path, working_dir: str, index_file: Path) -> Tuple[bool, str, List[str]]:
-        """Stage the working tree into the per-project index.
-
-        Returns ``(ok, stderr, skipped)``.  ``skipped`` lists entries git could not
-        read: the index is written without them, so they are absent from this
-        snapshot and a rollback leaves them untouched instead of restoring them.
-        Retries once after removing a stale ``<index>.lock`` — what a stage killed
-        by its own timeout leaves behind, and which nothing else ever removes.
-        """
-        skipped: List[str] = []
-        err = ""
-        for attempt in (0, 1):
-            # v0.23.0: upstream preflight owns store self-exclusion + oversize pathspec;
-            # --ignore-errors inside it preserves our partial-snapshot behavior.
-            ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
-            if ok:
-                return True, err, skipped
-            if _stage_partial(err) and index_file.exists():
-                # ``--ignore-errors`` exits non-zero for an unreadable entry but
-                # still writes the index: the snapshot is usable and partial.
-                skipped = _skipped_entries(err)
-                logger.warning(
-                    "Checkpoint: %d entr%s skipped while staging %s (unreadable, vanished or "
-                    "ignored): %s (absent from this snapshot; a rollback leaves them as they are)",
-                    len(skipped), "y" if len(skipped) == 1 else "ies", working_dir,
-                    ", ".join(skipped[:5]) + ("…" if len(skipped) > 5 else ""),
-                )
-                return True, err, skipped
-            if attempt == 0 and _index_lock_blocked(err):
-                lock = _removable_stale_lock(index_file)
-                if lock is not None:
-                    try:
-                        lock.unlink()
-                    except OSError as exc:
-                        logger.warning(
-                            "Checkpoint: stale index lock %s could not be removed: %s", lock, exc,
-                        )
-                        return False, err, skipped
-                    logger.warning(
-                        "Checkpoint: removed stale index lock %s while staging %s "
-                        "(no live holder, age ≥ %ds); retrying once",
-                        lock, working_dir, _STALE_LOCK_AGE_S,
-                    )
-                    continue
-            if attempt == 0 and _transient_stat_failure(err):
-                logger.warning(
-                    "Checkpoint: transient 'unable to stat' while staging %s "
-                    "(file renamed/removed during add); retrying once", working_dir,
-                )
-                time.sleep(0.5)
-                continue
-            return False, err, skipped
-        return False, err, skipped
-
-    def _record_snapshot_state(
-        self, store: Path, working_dir: str, *, ok: bool, code: str = "", detail: str = "",
-    ) -> None:
-        """Record this project's last snapshot outcome where a probe can read it.
-
-        Checkpoint failures are invisible on the gateway path, so the outcome is
-        written next to the project rather than only into a log: 435 checkpoint
-        errors accumulated with nothing on the host reading ``logs/errors.log``.
-        Best effort — never raises.
-        """
-        path = _snapshot_state_path(store, _project_hash(working_dir))
-        state: Dict = {
-            "workdir": str(_normalize_path(working_dir)),
-            "ok": ok,
-            "ts": time.time(),
-            "code": code,
-            "detail": detail[:400],
-        }
-        try:
-            if ok:
-                state["last_ok_ts"] = state["ts"]
-            else:
-                try:
-                    previous = json.loads(path.read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError):
-                    previous = {}
-                if isinstance(previous, dict) and previous.get("last_ok_ts"):
-                    state["last_ok_ts"] = previous["last_ok_ts"]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(state), encoding="utf-8")
-        except OSError as exc:
-            logger.debug("Could not write snapshot state %s: %s", path, exc)
-
-    def _warn_snapshot_problem(self, store: Path, working_dir: str, code: str, detail: str) -> None:
-        """Report a snapshot that will not be taken — once per project per session.
-
-        The failure used to be a single DEBUG line, and while the raw git error
-        does reach ``logs/errors.log`` at ERROR nothing reads that file: one
-        project went eight days without a snapshot unnoticed.  A stable
-        ``Checkpoint FAILED`` prefix plus the ``snapshot-state`` file make the
-        condition visible without log scraping.
-        """
-        key = (str(_normalize_path(working_dir)), code)
-        if key not in self._warned_snapshot_problems:
-            self._warned_snapshot_problems.add(key)
-            logger.warning(
-                "Checkpoint FAILED for %s (%s): %s — no snapshot was taken, so rollback for "
-                "this project covers nothing after its last successful checkpoint",
-                working_dir, code, detail,
-            )
-        self._record_snapshot_state(store, working_dir, ok=False, code=code, detail=detail)
-
     def _take(self, working_dir: str, reason: str, *, prune: bool = True) -> bool:
         """Take a snapshot.  Returns True on success."""
         store = _store_path()
-
-        # D2（2026-11-25）：易变根目录（/tmp 等）不建快照。放在 _init_store 之前：
-        # 连 projects/<hash>.json 都不注册，避免 /tmp 幻影项目再生。
-        if _is_volatile_root(working_dir):
-            logger.debug("Checkpoint skipped: volatile root (%s)", working_dir)
-            return False
 
         err = _init_store(store, working_dir)
         if err:
@@ -2202,17 +1560,9 @@ class CheckpointManager:
 
         _touch_project(store, working_dir)
 
-        # Quick size guard — don't try to snapshot enormous directories.  The
-        # reading is an entry count (directories included, see _dir_file_count),
-        # and the skip is reported: it produces no snapshot at all, so a quiet
-        # DEBUG line here is how a working tree silently stops being protected.
-        entries = _dir_file_count(working_dir, skip=_count_skip_names(store))
-        if entries > _MAX_FILES:
-            self._warn_snapshot_problem(
-                store, working_dir, "too_many_entries",
-                f"more than {_MAX_FILES} entries in the working tree "
-                f"(raise HERMES_CHECKPOINT_MAX_ENTRIES to snapshot it anyway)",
-            )
+        # Quick size guard — don't try to snapshot enormous directories
+        if _dir_file_count(working_dir) > _MAX_FILES:
+            logger.debug("Checkpoint skipped: >%d files in %s", _MAX_FILES, working_dir)
             return False
 
         dir_hash = _project_hash(working_dir)
@@ -2245,24 +1595,15 @@ class CheckpointManager:
             # First snapshot for this project.
             index_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # v0.23.0: drop entries the old tree carries but this build excludes BEFORE staging.
+        # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
+        # re-reads every tracked path, and a locked browser-profile file would fail it each time.
         _unstage_store(store, working_dir, index_file)
         if not _unstage_excluded(store, working_dir, index_file):
             logger.debug("Checkpoint could not drop newly excluded paths from the index")
             return False
-        # Stage with per-project index.  Include a per-stage file-size filter
-        # via ``core.bigFileThreshold`` is not what we want — instead, the
-        # oversize paths are excluded from the pathspec before git hashes them,
-        # and the exclude file covers the broad patterns (see :meth:`_stage`).
-        ok, err, skipped = self._stage(store, working_dir, index_file)
+        ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file)
         if not ok:
-            if _BENIGN_ADD_ERR in err:
-                # The project directory vanished between the size guard and the
-                # stage: routine, and _run_git already logs it.  Keep it quiet
-                # so the reportable failures below stay meaningful.
-                logger.debug("Checkpoint git-add failed: %s", err)
-            else:
-                self._warn_snapshot_problem(store, working_dir, "git_add_failed", err)
+            logger.debug("Checkpoint git-add failed: %s", err)
             return False
 
         if self.max_file_size_mb > 0:
@@ -2350,11 +1691,6 @@ class CheckpointManager:
             return False
 
         logger.debug("Checkpoint taken in %s: %s (%s)", working_dir, reason, new_sha[:8])
-        self._record_snapshot_state(
-            store, working_dir, ok=True,
-            code="partial_entries" if skipped else "",
-            detail=(", ".join(skipped[:5])) if skipped else "",
-        )
 
         # Count and size budgets share one failure boundary.
         if prune:
@@ -2383,8 +1719,6 @@ class CheckpointManager:
     ) -> tuple[bool, str]:
         """Stage the worktree without opening files already over the size cap."""
         add_args = _stage_all_args(store.parent, working_dir)
-        # Host-custom: keep partial snapshots for unreadable entries (upstream exits non-zero).
-        add_args.insert(1, "--ignore-errors")
         oversize_pathspec: Optional[Path] = None
         if self.max_file_size_mb > 0:
             oversize = self._oversize_paths_for_staging(store, working_dir, index_file)
@@ -2393,23 +1727,9 @@ class CheckpointManager:
             if oversize:
                 # git refuses command-line pathspecs beside --pathspec-from-file, so the
                 # store self-exclusion rides in the same file.
-                excl = (
-                    oversize
-                    + _store_pathspecs(store.parent, working_dir)
-                    # Nested repos (unborn HEAD) ride in the same file: git refuses
-                    # command-line pathspecs beside --pathspec-from-file, and omitting
-                    # them fails the whole project's staging (e2e fixtures).
-                    + _nested_repo_roots(working_dir)
-                )
-                # Naming an already-ignored path makes `git add` exit non-zero
-                # ("paths are ignored", hint: use -f) even though everything else
-                # staged fine — drop those entries (they are outside the commit by
-                # definition, so the exclusion is redundant).
-                ignored = _ignored_paths(store, working_dir, excl)
-                if ignored:
-                    excl = [p for p in excl if p not in ignored]
-                oversize_pathspec = self._write_oversize_pathspec(excl)
-                add_args = ["add", "-A", "--ignore-errors"]
+                oversize_pathspec = self._write_oversize_pathspec(
+                    oversize + _store_pathspecs(store.parent, working_dir))
+                add_args = ["add", "-A"]
                 add_args.extend([
                     f"--pathspec-from-file={oversize_pathspec}",
                     "--pathspec-file-nul",
@@ -2417,7 +1737,7 @@ class CheckpointManager:
         try:
             ok, _, err = _run_git(
                 add_args, store, working_dir,
-                timeout=_GIT_STAGE_TIMEOUT, index_file=index_file,
+                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
             )
             return ok, err
         finally:
@@ -2503,32 +1823,18 @@ class CheckpointManager:
         return True
 
     def _prune(self, store: Path, working_dir: str, ref: str) -> None:
-        """Checkpoint-take path: this project's snapshot-count budget plus one size round,
-        scoped to this project, with the gc deferred to the periodic prune — a repack here
-        held the tool call for the whole gc on a large store.
-
-        The size round used to rewrite the oldest snapshot of *every* project whenever the
-        shared store was over ``max_total_size_mb``, so one oversized project discarded
-        unrelated projects' oldest rollback anchors on every take (silently, with no way
-        back).  Only the project being snapshotted loses a snapshot here; the store-wide
-        loop belongs to the maintenance prune.  No further size round runs until that
-        prune has reclaimed the last one.
-        """
+        """Checkpoint-take path: snapshot-count budget plus one size round, gc deferred to the
+        periodic prune — a repack here held the tool call for the whole gc on a large store.
+        No further size round runs until that prune has reclaimed the last one."""
         from agent.checkpoints.pruning import Pruner, PruneError
-
 
         pruner = Pruner(_run_git, store, working_dir, _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
         try:
             pruner.trim(ref, self.max_snapshots)
-            if pruner.drop_oldest_snapshot(ref, self.max_total_size_mb * 1024 * 1024):
-                if not self._warned_store_over_cap:
-                    self._warned_store_over_cap = True
-                    logger.warning(
-                        "Checkpoint store is over its %d MB budget — dropped the oldest snapshot "
-                        "of %s; no other project's snapshots were touched. Run the maintenance "
-                        "prune (`hermes checkpoints prune`) to reclaim the space.",
-                        self.max_total_size_mb, working_dir,
-                    )
+            if pruner.drop_one_round(self.max_total_size_mb * 1024 * 1024):
+                logger.warning("Checkpoint store exceeded checkpoints.max_total_size_mb (%d MB): dropped "
+                               "the oldest snapshot of every project; the next prune reclaims the space",
+                               self.max_total_size_mb)
         except (PruneError, OSError) as exc:
             logger.warning("Checkpoint pruning stopped: %s", exc)
 

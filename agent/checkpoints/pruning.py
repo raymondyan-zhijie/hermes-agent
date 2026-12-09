@@ -109,25 +109,21 @@ class Pruner:
         if len(commits) > keep_count:
             self._rewrite(ref, commits, commits[-keep_count:], gc=False)
 
-    def drop_oldest_snapshot(self, ref: str, cap_bytes: int) -> bool:
-        """Take-path size response, scoped to ONE project (this one).
-
-        The former take-path response rewrote every project's ref when the shared
-        store was over the cap, so a single oversized project silently discarded
-        unrelated projects' oldest rollback anchors on *every* take.  The take path knows
-        exactly one project, so only that project loses a snapshot here; the
-        store-wide loop stays in :meth:`enforce_size`, where the maintenance
-        prune runs it deliberately.  ``gc_pending`` (upstream #138039) keeps a
-        pending rewrite's stale size from dropping another snapshot per take.
-        """
+    def drop_one_round(self, cap_bytes: int) -> bool:
+        """Over the cap on the take path: drop the oldest snapshot of every project once and
+        defer the gc. A rewrite's objects stay on disk until that gc, so while one is pending
+        the size cannot have moved and another round is judged on a stale number: dropping
+        anyway flattened every project to one snapshot within a few takes (#138039). The
+        periodic prune reclaims first and then enforces the cap on the compacted store."""
         if cap_bytes <= 0 or self.gc_pending() or self.dir_size(self.store) <= cap_bytes:
             return False
-        commits = self._commits(ref)
-        if len(commits) <= 1:
-            return False
-        self._rewrite(ref, commits, commits[1:], gc=False)
-        return True
-
+        changed = False
+        for ref in self._git(["for-each-ref", "--format=%(refname)", self.refs_prefix]).splitlines():
+            commits = self._commits(ref)
+            if len(commits) > 1:
+                self._rewrite(ref, commits, commits[1:], gc=False)
+                changed = True
+        return changed
 
     def enforce_size(self, cap_bytes: int) -> bool:
         """Periodic prune: gc per round (the measurement only moves after a repack) until the
