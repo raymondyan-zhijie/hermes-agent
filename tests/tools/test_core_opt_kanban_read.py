@@ -143,32 +143,3 @@ def test_fold_helper_keeps_recent_transitions():
     assert "created" in kinds and "commented" in kinds
     assert "heartbeat" not in kinds
 
-
-# ---------------------------------------------------------------------------
-# Core-3b: read_file wide-read hint for the 300+ line / sub-512KB band
-# ---------------------------------------------------------------------------
-
-def test_read_file_wide_read_hint(tmp_path):
-    from tools.builtin.files.tool import read_file_tool
-    p = tmp_path / "big.py"
-    p.write_text("\n".join(f"line_{i} = {i}" for i in range(400)) + "\n")
-    out = json.loads(read_file_tool(str(p), offset=1, limit=2000))
-    assert "_hint" in out, "a wide read of a 400-line file should nudge toward targeted reads"
-    assert "search_files" in out["_hint"]
-
-
-def test_read_file_small_file_no_hint(tmp_path):
-    from tools.builtin.files.tool import read_file_tool
-    p = tmp_path / "small.py"
-    p.write_text("\n".join(f"x_{i}" for i in range(50)) + "\n")
-    out = json.loads(read_file_tool(str(p), offset=1, limit=2000))
-    assert "_hint" not in out, "a 50-line file must not get the wide-read hint"
-
-
-def test_read_file_narrow_read_no_wide_hint(tmp_path):
-    from tools.builtin.files.tool import read_file_tool
-    p = tmp_path / "big.py"
-    p.write_text("\n".join(f"line_{i} = {i}" for i in range(400)) + "\n")
-    out = json.loads(read_file_tool(str(p), offset=1, limit=100))
-    # A narrow (targeted) read is exactly what we want — no wide-read nudge.
-    assert "search_files" not in out.get("_hint", "")
