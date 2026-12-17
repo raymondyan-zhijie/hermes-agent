@@ -2236,8 +2236,9 @@ def resolve_external_process_provider_credentials(provider_id: str, *, login: Li
 # ── CLI Commands — login / logout ───────────────────────────────────────────────────────────────────
 
 def _update_config_for_provider(*args, **kwargs):
-    from hermes_cli.config import _config_write_lock, get_config_path
-    with _config_write_lock(get_config_path()):
+    from hermes_cli.config import get_config_path
+    from hermes_cli.config_backend import path_write_lock
+    with path_write_lock(get_config_path(), "config"):
         return _update_config_for_provider_locked(*args, **kwargs)
 
 
@@ -2316,8 +2317,9 @@ def _logout_default_provider_from_config() -> Optional[str]:
 
 
 def _reset_config_provider() -> Path:
-    from hermes_cli.config import _config_write_lock, get_config_path
-    with _config_write_lock(get_config_path()):
+    from hermes_cli.config import get_config_path
+    from hermes_cli.config_backend import path_write_lock
+    with path_write_lock(get_config_path(), "config"):
         return _reset_config_provider_locked()
 
 

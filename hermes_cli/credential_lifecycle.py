@@ -84,16 +84,17 @@ def _scrub_config_yaml_mirrors(old_value: str, new_value: str | None) -> list[st
     """Reconcile config.yaml mirrors of ``old_value`` under the config write lock.
 
     P1-1 (2026-11-25): the previous body read, mutated and replaced config.yaml entirely
-    outside ``_config_write_lock``; a concurrent ``config set`` (CLI/cron/worker) could be
+    outside ``path_write_lock``; a concurrent ``config set`` (CLI/cron/worker) could be
     silently overwritten. The whole read-modify-replace cycle now runs while holding the
     cross-process lock, so a credential rotation cannot drop another writer's key.
     """
     if not old_value:
         return []
-    from hermes_cli.config import _config_write_lock, get_config_path
+    from hermes_cli.config import get_config_path
+    from hermes_cli.config_backend import path_write_lock
 
     config_path = get_config_path()
-    with _config_write_lock(config_path):
+    with path_write_lock(config_path, "config"):
         return _scrub_config_yaml_mirrors_locked(old_value, new_value, config_path)
 
 

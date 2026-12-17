@@ -410,8 +410,8 @@ def _channel_config_paths(raw: dict, platforms: Iterable[str]) -> list[tuple[str
 
 
 def strip_channel_config(config_path: Path, index: Optional[ChannelKeyIndex] = None) -> list[str]:
-    from hermes_cli.config import _config_write_lock
-    with _config_write_lock(config_path):
+    from hermes_cli.config_backend import path_write_lock
+    with path_write_lock(config_path, "config"):
         return _strip_channel_config_locked(config_path, index)
 
 

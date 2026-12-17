@@ -154,8 +154,8 @@ def _write_profile_config(connection, edit):
     from hermes_cli.config_backend import ConfigIgnoredError
     with _profile_runtime_scope(Path(connection.authority.profile_id)), _WRITE_LOCK:
         path = get_config_path()
-        from hermes_cli.config import _config_write_lock
-        with _config_write_lock(path):
+        from hermes_cli.config_backend import path_write_lock
+        with path_write_lock(path, "config"):
             try:
                 cfg = read_user_config_raw(path)
             except Exception as exc:  # unparseable: never overwrite the user's file

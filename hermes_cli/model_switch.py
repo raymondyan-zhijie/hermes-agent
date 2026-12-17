@@ -1919,9 +1919,10 @@ _MISSING = object()
 
 def persist_model_selection(result: ModelSwitchResult, config_path: Any = None) -> None:
     from pathlib import Path
-    from hermes_cli.config import _config_write_lock, get_config_path
+    from hermes_cli.config import get_config_path
+    from hermes_cli.config_backend import path_write_lock
     path = Path(config_path) if config_path else get_config_path()
-    with _config_write_lock(path):
+    with path_write_lock(path, "config"):
         return _persist_model_selection_locked(result, config_path)
 
 
