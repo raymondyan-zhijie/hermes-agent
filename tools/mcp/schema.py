@@ -440,8 +440,11 @@ def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
         return None
     ttl_ms = entry.get("ttl_ms")
     written_at = entry.get("written_at")
+    # A non-positive TTL means "no freshness hint", not "already stale": the mcp SDK
+    # defaults ttl_ms to 0, so expiring on it would make every lazy server an eager spawn.
     expired = (
         isinstance(ttl_ms, (int, float))
+        and float(ttl_ms) > 0
         and isinstance(written_at, (int, float))
         and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
     )
