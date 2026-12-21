@@ -342,26 +342,37 @@ KANBAN_COMMENT_SCHEMA = _schema(
 KANBAN_ATTACH_SCHEMA = _schema(
     "kanban_attach",
     (
-        "Attach a file to a task by passing its bytes inline (base64). "
-        "Use for genuine file artifacts the next worker or a human should "
-        "be able to download — generated reports, images, exports. The "
-        "file is stored as a real attachment (not a comment link) under "
-        "the task's attachments dir, capped at 25 MB. Prefer "
-        "kanban_attach_url when you only have a URL."
+        "Attach a file to a task, either by passing its bytes inline (base64) "
+        "or — for a dispatcher-owned worker — by a path inside this task's "
+        "own workspace. Use for genuine file artifacts the next worker or a "
+        "human should be able to download — generated reports, images, "
+        "exports. The file is stored as a real attachment (not a comment "
+        "link) under the task's attachments dir, capped at 25 MB. Pass "
+        "exactly one of content_base64 or path; path is resolved against the "
+        "task's workspace_path only (traversal, symlink escapes and "
+        "sensitive paths are refused). Prefer kanban_attach_url when you only "
+        "have a URL."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "filename": _prop("string", (
                 "File name to store it under (e.g. 'report.pdf'). "
-                "Directory components are stripped; only the leaf is kept."
+                "Directory components are stripped; only the leaf is kept. "
+                "Defaults to the source file's basename in path mode."
         )),
         "content_base64": {
             "type": "string",
             "description": "The file contents, base64-encoded. Max 25 MB decoded.",
         },
+        "path": _prop("string", (
+                "Workspace-local path of a file to attach (worker-only): resolved "
+                "inside this task's own workspace_path, never a caller-supplied "
+                "root. Max 25 MB; regular files only; .git/.env/secrets/keys "
+                "are refused."
+        )),
         "content_type": _prop("string", "Optional MIME type (e.g. 'application/pdf')."),
     },
-    ["filename", "content_base64"],
+    [],
 )
 
 KANBAN_ATTACH_URL_SCHEMA = _schema(

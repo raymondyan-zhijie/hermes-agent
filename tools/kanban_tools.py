@@ -1050,12 +1050,178 @@ def _store_attachment(board, tid, filename, data, content_type) -> str:
         return _ok(task_id=tid, attachment_id=att_id, size=len(data))
 
 
+# --- kanban_attach local-path mode: worker-only, confined to the task workspace ---
+#
+# Hard constraints (card t_a55286ff / t_f37c075c):
+#   1. only a dispatcher-owned worker may use `path` (owned_kanban_task() must
+#      name this task); orchestrator / CLI / delegated-child callers cannot.
+#   2. the ONLY allowed root is the task row's own workspace_path (from the DB);
+#      there is no caller-supplied root argument.
+#   3. traversal is refused; realpath must stay inside the root; the final open
+#      uses O_NOFOLLOW and the fd is re-checked via fstat (dev/ino/size) and
+#      /proc/self/fd before a bounded read (max_bytes hard cap).
+#   4. sensitive paths inside the workspace (.git, .env*, secrets/, auth.json,
+#      config.yaml, state.db*, keys/certs) are refused.
+#   5. the audit line records task_id/profile/basename/size and the RELATIVE
+#      source only — never the absolute workspace path.
+
+_ATTACH_PATH_DENY_COMPONENTS = frozenset({
+    ".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets",
+})
+_ATTACH_PATH_DENY_NAMES = frozenset({
+    "auth.json", "config.yaml", "credentials", "credentials.json", ".netrc",
+    "state.db", "state.db-wal", "state.db-shm",
+})
+_ATTACH_PATH_DENY_PREFIXES = (".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_ATTACH_PATH_DENY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+
+
+def _attach_path_refused(rel: str) -> Optional[str]:
+    """Reason string when the workspace-relative path is sensitive, else None."""
+    parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return "empty path"
+    for part in parts:
+        if part in _ATTACH_PATH_DENY_COMPONENTS:
+            return f"path component {part!r} is not attachable"
+    leaf = parts[-1]
+    low = leaf.lower()
+    if low in _ATTACH_PATH_DENY_NAMES:
+        return f"file {leaf!r} is not attachable"
+    if low.startswith(_ATTACH_PATH_DENY_PREFIXES):
+        return "credential-like file name is not attachable"
+    if low.endswith(_ATTACH_PATH_DENY_SUFFIXES):
+        return "key/certificate file is not attachable"
+    return None
+
+
+def _read_workspace_attachment(task, raw_path: str, max_bytes: int) -> tuple[bytes, str]:
+    """Bounded read of ``raw_path`` under ``task.workspace_path`` (the only
+    allowed root). Returns ``(data, rel_source)``; raises ``_Reject`` on
+    traversal, escape (incl. symlink), non-regular files, sensitive paths, or
+    a size over ``max_bytes`` (checked by stat before any read, and again
+    while reading)."""
+    import stat as _stat
+
+    root = (getattr(task, "workspace_path", None) or "").strip()
+    if not root:
+        raise _Reject(
+            f"kanban_attach(path=...): task {getattr(task, 'id', '?')} has no "
+            "workspace_path; local-path attach needs a claimed task workspace")
+    root_real = os.path.realpath(root)
+    if not os.path.isdir(root_real):
+        raise _Reject(f"kanban_attach(path=...): task workspace is missing")
+
+    raw = raw_path.strip()
+    if not raw or "\x00" in raw:
+        raise _Reject("kanban_attach(path=...): path is required")
+    # Refuse '..' traversal syntactically before touching the filesystem.
+    if ".." in [p for p in raw.replace("\\", "/").split("/") if p]:
+        raise _Reject("kanban_attach(path=...): '..' traversal is not allowed")
+    norm = os.path.normpath(raw.replace("\\", "/"))
+    if norm in (".", ""):
+        raise _Reject("kanban_attach(path=...): path is required")
+    candidate = norm if os.path.isabs(norm) else os.path.join(root_real, norm)
+    resolved = os.path.realpath(candidate)
+    try:
+        inside = os.path.commonpath([root_real, resolved]) == root_real and resolved != root_real
+    except ValueError:
+        inside = False
+    if not inside:
+        raise _Reject("kanban_attach(path=...): path escapes the task workspace")
+    rel = os.path.relpath(resolved, root_real)
+    refused = _attach_path_refused(rel)
+    if refused:
+        raise _Reject(f"kanban_attach(path=...): {refused}")
+    # Size/type bound BEFORE opening: stat first, then open O_NOFOLLOW.
+    try:
+        pre = os.lstat(resolved)
+    except OSError:
+        raise _Reject(f"kanban_attach(path=...): no such file in workspace: {rel}")
+    if _stat.S_ISLNK(pre.st_mode) or not _stat.S_ISREG(pre.st_mode):
+        raise _Reject("kanban_attach(path=...): only regular files are attachable")
+    if pre.st_size > max_bytes:
+        raise _Reject(
+            f"kanban_attach(path=...): attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as e:
+        raise _Reject(f"kanban_attach(path=...): cannot open {rel}: {e.strerror or e}")
+    try:
+        post = os.fstat(fd)
+        if not _stat.S_ISREG(post.st_mode) or (
+                (post.st_dev, post.st_ino) != (pre.st_dev, pre.st_ino)):
+            raise _Reject("kanban_attach(path=...): file changed or is not a regular file")
+        if post.st_size > max_bytes:
+            raise _Reject(
+                f"kanban_attach(path=...): attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
+        fd_real = os.path.realpath(f"/proc/self/fd/{fd}")
+        try:
+            still_inside = (os.path.commonpath([root_real, fd_real]) == root_real
+                            and fd_real != root_real)
+        except ValueError:
+            still_inside = False
+        if not still_inside:
+            raise _Reject("kanban_attach(path=...): opened file is outside the task workspace")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise _Reject(
+                    f"kanban_attach(path=...): attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
+            chunks.append(chunk)
+        return b"".join(chunks), rel
+    finally:
+        os.close(fd)
+
+
+def _attach_local_path(board, tid: str, raw_path: str, filename, content_type) -> str:
+    """kanban_attach(path=...): read inside the task's DB workspace_path, then
+    reuse the single store_attachment_bytes write path (25 MB cap + safe name)."""
+    from hermes_cli import kanban_db as kb
+    with _board(board) as (kb_, conn):
+        task = _existing_task(kb_, conn, tid)
+    data, rel = _read_workspace_attachment(task, raw_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
+    name = str(filename).strip() if filename and str(filename).strip() else os.path.basename(rel)
+    try:
+        profile = _persisted_identity()
+    except Exception:
+        profile = "unknown"
+    logger.info(
+        "kanban_attach path mode: task_id=%s profile=%s basename=%s size=%d source=%s",
+        tid, profile, os.path.basename(rel), len(data), rel,
+    )
+    return _store_attachment(board, tid, name, data, content_type)
+
+
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
-    """Attach an inline (base64) file to a task."""
+    """Attach a file to a task: inline base64, or (worker-only) a path inside
+    the task's own workspace_path."""
     tid = _worker_guard("kanban_attach", args)
+    path_arg = args.get("path")
+    content_b64 = args.get("content_base64")
+    if path_arg is not None and content_b64 is not None:
+        raise _Reject("kanban_attach: pass exactly one of content_base64 or path (got both)")
+    if path_arg is None and content_b64 is None:
+        raise _Reject("kanban_attach: one of content_base64 or path is required")
+    if path_arg is not None:
+        if not owned_kanban_task():
+            raise _Reject(
+                "kanban_attach(path=...): local-path mode is only available to a "
+                "dispatcher-owned worker; orchestrator/CLI callers must use "
+                "kanban_attach_url or content_base64")
+        if not str(path_arg).strip():
+            raise _Reject("kanban_attach(path=...): path is required")
+        return _attach_local_path(
+            args.get("board"), tid, str(path_arg), args.get("filename"), args.get("content_type"))
     filename = _require_text(args, "filename")
-    content_b64 = _require_text(args, "content_base64")
+    content_b64 = content_b64 if isinstance(content_b64, str) else _require_text(args, "content_base64")
     import base64
     import binascii
     try:
