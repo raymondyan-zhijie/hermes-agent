@@ -1237,38 +1237,48 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
-    for bad scheme, blocked target, too many redirects, or a body over the cap (checked
-    while streaming, so nothing oversize is buffered)."""
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. The connection
+    itself goes through ``create_ssrf_safe_client``: the hostname is re-resolved and validated
+    at TCP connect time and only the vetted IP is dialed (Host/SNI stay on the hostname), so a
+    public name that rebinds to a private/loopback/metadata address after the pre-flight check
+    is blocked (DNS-rebinding TOCTOU). ``ValueError`` for bad scheme, blocked target, too many
+    redirects, or a body over the cap (checked while streaming, so nothing oversize is
+    buffered)."""
     from urllib.parse import urljoin, urlparse
-    import httpx
-    from utils.url_safety import is_safe_url
+    from utils.url_safety import (
+        SSRFConnectionBlocked, create_ssrf_safe_client, is_safe_url)
     current_url = url
-    for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
-        scheme = (urlparse(current_url).scheme or "").lower()
-        if scheme not in ("http", "https"):
-            raise ValueError(f"unsupported URL scheme {scheme!r}; only http/https are allowed")
-        if not is_safe_url(current_url):
-            raise ValueError(
-                f"URL blocked by SSRF protection (private/internal address): {current_url}")
-        chunks: list[bytes] = []
-        total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
-            if resp.is_redirect:
-                location = resp.headers.get("location")
-                if not location:
-                    raise ValueError(f"redirect without Location header from {current_url}")
-                current_url = urljoin(current_url, location)
-                continue
-            resp.raise_for_status()
-            content_type = (resp.headers.get("content-type") or "").split(";")[0].strip() or None
-            for chunk in resp.iter_bytes(1024 * 1024):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
-                chunks.append(chunk)
-        return b"".join(chunks), content_type
+    with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"},
+                                 timeout=30, follow_redirects=False) as client:
+        for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
+            scheme = (urlparse(current_url).scheme or "").lower()
+            if scheme not in ("http", "https"):
+                raise ValueError(f"unsupported URL scheme {scheme!r}; only http/https are allowed")
+            if not is_safe_url(current_url):
+                raise ValueError(
+                    f"URL blocked by SSRF protection (private/internal address): {current_url}")
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                with client.stream("GET", current_url) as resp:
+                    if resp.is_redirect:
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise ValueError(f"redirect without Location header from {current_url}")
+                        current_url = urljoin(current_url, location)
+                        continue
+                    resp.raise_for_status()
+                    content_type = (resp.headers.get("content-type") or "").split(";")[0].strip() or None
+                    for chunk in resp.iter_bytes(1024 * 1024):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(
+                                f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
+                        chunks.append(chunk)
+            except SSRFConnectionBlocked as e:
+                logger.warning("kanban_attach_url blocked at connect (SSRF): %s", e)
+                raise ValueError(f"URL blocked by SSRF protection at connect: {e}") from e
+            return b"".join(chunks), content_type
     raise ValueError(f"too many redirects fetching {url}")
 
 

@@ -1463,25 +1463,34 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
     """A public URL passes the guard and the bytes are stored (mocked fetch)."""
     from pathlib import Path
 
-    import httpx
-
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
+    from utils import url_safety
 
     _fake_public_dns(monkeypatch, {"files.example.com": "93.184.216.34"})
 
     payload = b"public fetch body"
 
-    def fake_stream(method, url, **kwargs):
-        assert url == "http://files.example.com/docs/spec.pdf"
-        return _FakeStreamResponse(
-            status_code=200,
-            headers={"content-type": "application/pdf; charset=binary"},
-            body=payload,
-        )
+    class _FakeSafeClient:
+        """Stands in for the SSRF-safe httpx client (no socket is opened)."""
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            assert url == "http://files.example.com/docs/spec.pdf"
+            return _FakeStreamResponse(
+                status_code=200,
+                headers={"content-type": "application/pdf; charset=binary"},
+                body=payload,
+            )
+
+    monkeypatch.setattr(url_safety, "create_ssrf_safe_client",
+                        lambda **kwargs: _FakeSafeClient())
 
     out = kt._handle_attach_url({"url": "http://files.example.com/docs/spec.pdf"})
     d = json.loads(out)
