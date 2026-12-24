@@ -1074,11 +1074,11 @@ _ATTACH_PATH_DENY_COMPONENTS = frozenset({
     ".git", ".ssh", ".gnupg", ".aws", ".kube", "secrets",
 })
 _ATTACH_PATH_DENY_NAMES = frozenset({
-    "auth.json", "config.yaml", "credentials", "credentials.json", ".netrc",
-    "state.db", "state.db-wal", "state.db-shm",
+    "auth.json", "config.yaml", "credentials", "credentials.json", "credentials.yaml",
+    ".netrc", "kubeconfig", "state.db", "state.db-wal", "state.db-shm",
 })
 _ATTACH_PATH_DENY_PREFIXES = (".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_ATTACH_PATH_DENY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+_ATTACH_PATH_DENY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".ovpn", ".kdbx")
 
 
 def _attach_path_refused(rel: str) -> Optional[str]:
@@ -1087,13 +1087,16 @@ def _attach_path_refused(rel: str) -> Optional[str]:
     if not parts:
         return "empty path"
     for part in parts:
-        if part in _ATTACH_PATH_DENY_COMPONENTS:
+        if part.lower() in _ATTACH_PATH_DENY_COMPONENTS:
             return f"path component {part!r} is not attachable"
     leaf = parts[-1]
     low = leaf.lower()
     if low in _ATTACH_PATH_DENY_NAMES:
         return f"file {leaf!r} is not attachable"
     if low.startswith(_ATTACH_PATH_DENY_PREFIXES):
+        return "credential-like file name is not attachable"
+    if low == "token" or low.startswith((
+            "token.", "token_", "token-", "tokens", "access_token", "refresh_token", "id_token")):
         return "credential-like file name is not attachable"
     if low.endswith(_ATTACH_PATH_DENY_SUFFIXES):
         return "key/certificate file is not attachable"
@@ -1145,6 +1148,8 @@ def _read_workspace_attachment(task, raw_path: str, max_bytes: int) -> tuple[byt
         raise _Reject(f"kanban_attach(path=...): no such file in workspace: {rel}")
     if _stat.S_ISLNK(pre.st_mode) or not _stat.S_ISREG(pre.st_mode):
         raise _Reject("kanban_attach(path=...): only regular files are attachable")
+    if pre.st_nlink > 1:
+        raise _Reject("kanban_attach(path=...): hard-linked files are not attachable")
     if pre.st_size > max_bytes:
         raise _Reject(
             f"kanban_attach(path=...): attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
@@ -1158,6 +1163,8 @@ def _read_workspace_attachment(task, raw_path: str, max_bytes: int) -> tuple[byt
         if not _stat.S_ISREG(post.st_mode) or (
                 (post.st_dev, post.st_ino) != (pre.st_dev, pre.st_ino)):
             raise _Reject("kanban_attach(path=...): file changed or is not a regular file")
+        if post.st_nlink > 1:
+            raise _Reject("kanban_attach(path=...): hard-linked files are not attachable")
         if post.st_size > max_bytes:
             raise _Reject(
                 f"kanban_attach(path=...): attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
