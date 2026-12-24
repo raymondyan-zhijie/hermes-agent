@@ -480,6 +480,24 @@ def test_find_and_rg_budget_timeout_sigpipe_and_engine_errors(tmp_path):
     assert parsed == ("dir/file-12-name.py", 8, "context here")
 
 
+def test_git_check_ignore_handles_non_ascii_paths(tmp_path):
+    if shutil.which("git") is None:
+        return
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".gitignore").write_text("忽略/\n", encoding="utf-8")
+    (repo / "忽略").mkdir()
+    (repo / "kept.txt").write_text("hit\n", encoding="utf-8")
+    (repo / "忽略" / "hit.txt").write_text("hit\n", encoding="utf-8")
+
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(repo)), cwd=str(repo))
+    r = ops.search("hit", path=str(repo), target="content", output_mode="files_only")
+    assert r.error is None
+    assert any(f.endswith("kept.txt") for f in r.files)
+    assert not any("忽略" in f for f in r.files)
+
+
 def test_git_fsmonitor_hardening_hidden_dirs_and_permission_helpers(tmp_path):
     # Pure permission diagnostic classification & path extraction.
     assert _is_permission_only_error("rg: /a/locked: Permission denied (os error 13)")
