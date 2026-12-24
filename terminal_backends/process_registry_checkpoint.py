@@ -10,6 +10,8 @@ from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
 
 logger = logging.getLogger("terminal_backends.process_registry")
+from pathlib import Path
+
 
 
 class ProcessCheckpointMixin:
@@ -23,6 +25,7 @@ class ProcessCheckpointMixin:
         """Write running process metadata to the checkpoint file atomically."""
         from terminal_backends.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from terminal_backends.hosted_scope import hosted_scope
+        from utils import atomic_json_write
 
         # A hosted caller only changes its own agent's records, which are never persisted here, so
         # it has no host change to write: it neither takes the lock nor rewrites this host's file.
@@ -57,17 +60,81 @@ class ProcessCheckpointMixin:
                     tracked_ids = {item.get("session_id") for item in entries}
                     entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
                 known = {*self._running, *self._finished}
-            from hermes_cli.active_sessions import _FileLock
-            from utils import atomic_json_write
-            path = _checkpoint_path()
-            # Every interpreter of the profile (owner, each managed worker) rewrites this file from
-            # its own table; a worker's output-log handoff is its only path to the next one, so a
-            # writer keeps the handoffs it does not track (read-merge-write under one file lock).
-            with _FileLock(path.with_name(path.name + ".lock")):
-                entries.extend(self._foreign_handoffs(path, known))
-                atomic_json_write(path, entries)
+                # Group by OWNING profile -- never by the ambient HERMES_HOME at write time:
+                # each profile's file holds only its own entries (P1-e).
+                # Resolve to PATHS before writing: two entries can resolve to the same file
+                # (a stale profile name falls back to this scope's own checkpoint), and writing
+                # that file twice would let the second group clobber the first.
+                # Snapshot -> resolve -> write -> reset all happen under ONE lock on purpose: with
+                # the writes (and the [] resets) outside it, a second thread's snapshot taken
+                # before a process exited could reset the just-written file to [] and silently
+                # drop a live entry.
+                by_path: Dict[Any, List[Dict[str, Any]]] = {}
+                for entry in entries:
+                    path = checkpoint_path_for_profile(profile_from_entry(entry))
+                    by_path.setdefault(path, []).append(entry)
+                # This scope's own file is ALWAYS written, even with zero entries: it must mirror
+                # the live registry, so "everything exited" has to land as [] rather than leaving
+                # the previous snapshot's ghost rows in place forever (the pre-grouping code
+                # rewrote the file unconditionally, which is what kept that invariant).
+                by_path.setdefault(_checkpoint_path(), [])
+                # setdefault keeps the mixin usable standalone (unit tests build it directly)
+                written_paths = self.__dict__.setdefault("_ckpt_files_written", set())
+                written: set = set()
+                for path, items in by_path.items():
+                    if self._merge_checkpoint_file(path, items, known):
+                        written.add(path)
+                        written_paths.add(path)
+                # A profile whose last process exited must go back to [] -- otherwise its
+                # file keeps ghost rows forever.  Only files this instance wrote are
+                # reset, so unrelated profiles are never touched. The reset goes through the
+                # merge as well: a bare [] would erase the handoffs the merge just preserved.
+                for path in list(written_paths):
+                    if path not in written:
+                        if self._merge_checkpoint_file(path, [], known):
+                            written_paths.discard(path)
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
+
+    def _merge_checkpoint_file(self, path, entries, known) -> bool:
+        """Write *path* from *entries*, keeping the handoffs on disk this registry never tracked
+        (upstream 92fec1607b0), and report whether the file was written.
+
+        ``_foreign_handoffs`` -> ``adoptable_log`` resolves the output directory from the LIVE
+        HERMES_HOME, so a target that is not this scope's own file is merged under ITS home's
+        scope -- otherwise every handoff that profile owns is judged foreign to it and deleted
+        by the very write meant to preserve it."""
+        from pathlib import Path
+        from hermes_cli.active_sessions import _FileLock
+        from hermes_constants import (
+            get_hermes_home, reset_hermes_home_override, set_hermes_home_override,
+        )
+        from utils import atomic_json_write
+
+        path = Path(path)
+        token = None
+        try:
+            if path.parent != get_hermes_home():
+                token = set_hermes_home_override(str(path.parent))
+            with _FileLock(path.with_name(path.name + ".lock")):
+                merged = [*entries]
+                seen = {item.get("session_id") for item in merged}
+                merged.extend(item for item in self._foreign_handoffs(path, known)
+                              if item.get("session_id") not in seen)
+                atomic_json_write(path, merged)
+            return True
+        except Exception:
+            # One unwritable path (a stale profile home, a read-only mount) must not
+            # abort the rest: the profiles later in this batch would lose their
+            # checkpoint too and come back orphaned after a restart (that is exactly
+            # what a single bogus ``profiles/<name>`` path used to do).
+            logger.warning(
+                "Failed to write checkpoint to %s (%d entries)", path, len(entries),
+                exc_info=True)
+            return False
+        finally:
+            if token is not None:
+                reset_hermes_home_override(token)
 
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
@@ -174,3 +241,69 @@ class ProcessCheckpointMixin:
                 })
         self._write_checkpoint(extra_entries=unresolved_scope_entries)
         return recovered
+
+
+
+def profile_from_entry(entry: Dict[str, Any]) -> str:
+    """Owning profile of a checkpoint entry: explicit field -> task_id/session_key -> "" (ambient).
+
+    The multiplexed gateway serves every profile from ONE process, so the ambient
+    ``HERMES_HOME`` at write time is NOT the owning profile of a tracked process
+    (P1-e: a default-profile background process was persisted into
+    ``profiles/design/processes.json``).  The spawn-time session profile is the
+    truth; the task id is the fallback for entries written before the field existed.
+    """
+    from session_keys import profile_from_session_key  # neutral module (no gateway dependency)
+
+    v = str(entry.get("profile") or "").strip()
+    if v:
+        return v
+    for key in ("owner_task_id", "task_id", "session_key"):
+        raw = str(entry.get(key) or "").strip()
+        if raw.startswith("session:"):  # task ids may carry the lineage prefix
+            raw = raw[len("session:"):]
+        # The native parser owns the ``main`` -> ``default`` / ``main~`` -> ``main`` mapping:
+        # NEVER return the raw namespace (an invented "main" directory loses the entry).
+        profile = profile_from_session_key(raw)
+        if profile:
+            return profile
+    return ""
+
+
+def checkpoint_path_for_profile(profile: str) -> Path:
+    """``processes.json`` owned by *profile*.
+
+    ``""`` -> this scope's authoritative ``_checkpoint_path()`` (the pre-existing behaviour: an
+    entry with no owner information belongs to whoever is writing it, and tests/CLI runs may
+    redirect ``CHECKPOINT_PATH``).  ``"default"`` -> the ROOT home's file, because the default
+    profile IS the launch home even when this process is serving another profile.  A named
+    profile -> its own home's file, but ONLY when that home exists:
+    ``atomic_json_write`` -> ``mkdir_under_hermes_home`` REFUSES a missing named-profile home
+    with ``FileNotFoundError`` (it asserts before mkdir), and that exception aborts the whole
+    checkpoint write -- every profile later in the batch silently loses its file.  A stale name
+    therefore degrades to this scope's checkpoint instead of aborting.
+    """
+    from terminal_backends.process_registry import _checkpoint_path  # lazy: 环形导入规避
+    from hermes_constants import get_default_hermes_root, named_profile_is_live
+    if not profile:
+        return _checkpoint_path()
+    root = get_default_hermes_root()
+    if profile == "default":
+        return root / "processes.json"
+    try:
+        from hermes_cli.profiles import get_profile_dir  # validates the id; imports no tools
+        home = get_profile_dir(profile)
+    except Exception:
+        logger.warning(
+            "Checkpoint entry claims profile %r that does not resolve; keeping it in this "
+            "scope's own checkpoint instead", profile)
+        return _checkpoint_path()
+    # Native liveness (dir + identity + not tombstoned) is stricter than a bare is_dir():
+    # a deleted profile never receives processes.json again, matching its never-revive rule.
+    if not named_profile_is_live(home):
+        logger.warning(
+            "Checkpoint entry claims profile %r whose home is not live (missing or deleted); "
+            "keeping it in this scope's own checkpoint instead of creating %s", profile, home)
+        return _checkpoint_path()
+    return home / "processes.json"
+
