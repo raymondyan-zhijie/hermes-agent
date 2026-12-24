@@ -177,6 +177,21 @@ def test_a_pasted_redirect_completes_the_same_flight(remote):
         oauth.complete_from_url(f"https://evil.example/other?code={code}&state={state}")
 
 
+def test_shared_legacy_renewals_keep_desktops_original_login_key(remote):
+    cid = _save(authMode="oauth")
+    _sign_in(remote, cid)
+    renewed = store.read_tokens(cid)
+    assert renewed
+    expected = hashlib.sha256(renewed["accessToken"].encode()).hexdigest()
+    for _ in range(2):
+        previous = renewed["accessToken"]
+        reach.resolve_target(cid, rejected_token=previous)
+        renewed = store.read_tokens(cid)
+        assert renewed and renewed["accessToken"] != previous
+        assert renewed.get("legacyKey") == expected
+        assert "loginId" not in renewed
+
+
 def test_an_expiring_access_token_is_rotated_and_a_rejected_refresh_drops_the_sign_in(remote):
     cid = _save(authMode="oauth")
     _sign_in(remote, cid)
@@ -216,6 +231,21 @@ def test_an_oauth_socket_ticket_is_minted_with_the_bearer(remote, monkeypatch):
     assert reach.mint_ws_ticket(cid) == "tk-1"
     ticket_call = next(h for p, h in remote.calls if p == "/api/auth/ws-ticket")
     assert ticket_call["authorization"] == "Bearer at-1"
+
+
+def test_failed_oauth_callback_keeps_exception_details_off_the_page(monkeypatch):
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    monkeypatch.setattr(web_server.app.state, "ui_surface", "webapp", raising=False)
+
+    def fail(**kwargs):
+        raise oauth.OAuthSignInError("internal diagnostic marker")
+
+    monkeypatch.setattr(oauth, "complete_sign_in", fail)
+    page = TestClient(web_server.app).get(oauth.CALLBACK_PATH)
+    assert page.status_code == 400
+    assert "Sign-in failed" in page.text
+    assert "try signing in again" in page.text
+    assert "internal diagnostic marker" not in page.text
 
 
 def test_the_routes_serve_only_the_webapp_and_the_callback_never_shows_a_token(remote, monkeypatch):

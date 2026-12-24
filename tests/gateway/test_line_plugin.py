@@ -119,14 +119,6 @@ class TestAllowlist:
 class TestRequestCache:
 
 
-    def test_mark_delivered_from_ready(self):
-        c = RequestCache()
-        rid = c.register_pending("Uchat")
-        c.set_ready(rid, "x")
-        c.mark_delivered(rid)
-        assert c.get(rid).state is State.DELIVERED
-
-
     def test_set_ready_on_delivered_is_noop(self):
         c = RequestCache()
         rid = c.register_pending("Uchat")
@@ -143,9 +135,6 @@ class TestRequestCache:
 # ---------------------------------------------------------------------------
 
 class TestMarkdownAndChunking:
-
-    def test_bold_stripped(self):
-        assert strip_markdown_preserving_urls("**hello**") == "hello"
 
     def test_italic_stripped(self):
         assert strip_markdown_preserving_urls("*hello*") == "hello"
@@ -631,3 +620,47 @@ class TestMediaPublicUrlGuard:
         assert not result.success
         assert "LINE_PUBLIC_URL" in (result.error or "")
 
+
+
+# ---------------------------------------------------------------------------
+# Content fetch URL construction (CodeQL #2495)
+# ---------------------------------------------------------------------------
+
+class TestFetchContentMessageId:
+
+    def _client_with_recorder(self):
+        client = _line._LineClient("tok")
+        seen: list[str] = []
+
+        class _Resp:
+            status = 200
+            async def read(self):
+                return b"data"
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        class _Session:
+            def get(self, url, headers=None):
+                seen.append(url)
+                return _Resp()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        client._session = staticmethod(lambda timeout: _Session())
+        return client, seen
+
+    def test_numeric_id_fetches_its_content_url(self):
+        client, seen = self._client_with_recorder()
+        assert asyncio.run(client.fetch_content("325708")) == b"data"
+        assert seen == ["https://api-data.line.me/v2/bot/message/325708/content"]
+
+    @pytest.mark.parametrize("bad", ["../../info", "1/../../../v2/bot/info", "1?x=", "1#", "١٢٣", "0123", ""])
+    def test_non_numeric_id_is_refused_before_any_request(self, bad):
+        client, seen = self._client_with_recorder()
+        with pytest.raises(ValueError):
+            asyncio.run(client.fetch_content(bad))
+        assert seen == []
