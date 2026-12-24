@@ -2,6 +2,7 @@
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
 """
+# health: allow FILE_LINES -- session-banner fallback pairing (#139992): the added lines are the runtime-model read and the notice field at this existing chokepoint; the module split is tracked separately
 
 from __future__ import annotations
 
@@ -384,6 +385,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         base_url = resolved.base_url
         if base_url and base_url_hostname(base_url) in ("localhost", "127.0.0.1", "0.0.0.0"):
             lines.append(t("gateway.session.info_endpoint", url=base_url))
+        if resolved.fallback_notice:
+            # Runtime-built user-facing string; no i18n key (#139992).
+            lines.append(resolved.fallback_notice)
         return "\n".join(lines)
 
     def _resolve_enabled_toolsets_for_source(
