@@ -689,6 +689,37 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 # --- Handlers ---
 
+_SHOW_EVENTS_WINDOW = 200
+_SHOW_HEARTBEAT_KEEP = 200
+
+
+def _fold_heartbeat_events(events: list, *, keep: int = _SHOW_HEARTBEAT_KEEP) -> tuple[list, dict | None]:
+    """Read-side projection: fold heartbeat noise out of ``kanban_show``'s event list.
+
+    Heartbeats are liveness ticks, not decisions. Keep the newest ``keep``
+    non-heartbeat events in order and summarise every heartbeat in the window
+    (count / latest note / first+last timestamps / run id). The DB is never
+    mutated. Returns ``(events, heartbeat_summary)``; summary is None when the
+    window has no heartbeats.
+    """
+    kept, hb = [], []
+    for e in events:
+        (hb if getattr(e, "kind", None) == "heartbeat" else kept).append(e)
+    rows = [_fields(e, _EVENT_FIELDS) for e in kept[-keep:]]
+    if not hb:
+        return rows, None
+    latest = max(hb, key=lambda e: e.created_at)
+    payload = latest.payload if isinstance(getattr(latest, "payload", None), dict) else {}
+    summary = {
+        "count": len(hb),
+        "latest_note": payload.get("note"),
+        "first_at": hb[0].created_at,
+        "last_at": latest.created_at,
+        "run_id": latest.run_id,
+    }
+    return rows, summary
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
     """Full task state: row, parents, children, comments, runs, last 50 events."""
@@ -704,8 +735,15 @@ def _handle_show(args: dict, **kw) -> str:
                 "task to show by default. Call kanban_list to see task ids on "
                 "the board, then kanban_show(task_id=<id>) for full state."),
         })
+    include_heartbeats = _parse_bool_arg(args, "include_heartbeats")
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
+        window = kb.list_events(conn, tid)[-_SHOW_EVENTS_WINDOW:]
+        if include_heartbeats:
+            events = [_fields(e, _EVENT_FIELDS) for e in window]
+            hb_summary = None
+        else:
+            events, hb_summary = _fold_heartbeat_events(window)
         shown = {
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
@@ -715,11 +753,13 @@ def _handle_show(args: dict, **kw) -> str:
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
             "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
-            # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
+            # Last 200 events, heartbeats folded into heartbeat_summary unless include_heartbeats.
+            "events": events,
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
             "worker_context": kb.build_worker_context(conn, tid)}
+        if hb_summary is not None:
+            shown["heartbeat_summary"] = hb_summary
         result = json.dumps(shown)
         if len(result) > DEFAULT_RESULT_SIZE_CHARS:
             # Every long field is in here twice; the context's copy is the one to shorten.

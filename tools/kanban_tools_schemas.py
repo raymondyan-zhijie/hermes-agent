@@ -60,6 +60,10 @@ KANBAN_SHOW_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "include_heartbeats": {
+            **_prop("boolean", "Return raw heartbeat events instead of folding them into heartbeat_summary."),
+            "default": False,
+        },
     },
     [],
 )
