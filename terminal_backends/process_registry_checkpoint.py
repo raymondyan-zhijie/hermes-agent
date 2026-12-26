@@ -4,14 +4,13 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
 
 logger = logging.getLogger("terminal_backends.process_registry")
-from pathlib import Path
-
 
 
 class ProcessCheckpointMixin:
@@ -25,7 +24,6 @@ class ProcessCheckpointMixin:
         """Write running process metadata to the checkpoint file atomically."""
         from terminal_backends.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from terminal_backends.hosted_scope import hosted_scope
-        from utils import atomic_json_write
 
         # A hosted caller only changes its own agent's records, which are never persisted here, so
         # it has no host change to write: it neither takes the lock nor rewrites this host's file.
@@ -104,18 +102,21 @@ class ProcessCheckpointMixin:
         HERMES_HOME, so a target that is not this scope's own file is merged under ITS home's
         scope -- otherwise every handoff that profile owns is judged foreign to it and deleted
         by the very write meant to preserve it."""
-        from pathlib import Path
+        from agent.runtime_scope import bind_state, scope_for_profile
         from hermes_cli.active_sessions import _FileLock
-        from hermes_constants import (
-            get_hermes_home, reset_hermes_home_override, set_hermes_home_override,
-        )
+        from hermes_constants import get_hermes_home
         from utils import atomic_json_write
 
         path = Path(path)
         token = None
         try:
             if path.parent != get_hermes_home():
-                token = set_hermes_home_override(str(path.parent))
+                # Bind a scope, never the legacy setter (code-health HX016). This merge needs the
+                # target home's PATHS only -- ``adoptable_log`` -> ``output_dir()`` reads the live
+                # home -- so it binds less on purpose: no secret scope and no terminal policy for a
+                # profile whose files this write never consults (a checkpoint write must not read
+                # another profile's ``.env`` or hydrate its secret sources).
+                token = bind_state(scope_for_profile(path.parent), secrets={}, terminal=False)
             with _FileLock(path.with_name(path.name + ".lock")):
                 merged = [*entries]
                 seen = {item.get("session_id") for item in merged}
@@ -134,7 +135,7 @@ class ProcessCheckpointMixin:
             return False
         finally:
             if token is not None:
-                reset_hermes_home_override(token)
+                token.reset()
 
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
@@ -270,6 +271,23 @@ def profile_from_entry(entry: Dict[str, Any]) -> str:
     return ""
 
 
+def _is_install_home(home: Path, root: Path) -> bool:
+    """Is *home* the install root itself or one of its named-profile homes?
+
+    Exactly the homes the owner router can name (``get_profile_dir`` -> ``<root>/profiles/<name>``).
+    Anything else -- a home override, a patched ``_checkpoint_path``, a sandbox tree, even one that
+    happens to sit inside the install -- is a redirected scope that must not write the install
+    root. Compared resolved, so a symlinked spelling cannot smuggle a foreign tree past the check.
+    """
+    try:
+        resolved, root_resolved = home.resolve(), root.resolve()
+    except OSError:
+        return False
+    if resolved == root_resolved:
+        return True
+    return resolved.parent.name == "profiles" and resolved.parent.parent == root_resolved
+
+
 def checkpoint_path_for_profile(profile: str) -> Path:
     """``processes.json`` owned by *profile*.
 
@@ -282,12 +300,26 @@ def checkpoint_path_for_profile(profile: str) -> Path:
     with ``FileNotFoundError`` (it asserts before mkdir), and that exception aborts the whole
     checkpoint write -- every profile later in the batch silently loses its file.  A stale name
     therefore degrades to this scope's checkpoint instead of aborting.
+
+    Every owner-routed path is relative to the install ROOT, which is only this scope's business
+    while this scope's own checkpoint lives in that install (the root itself or one of its
+    ``profiles/<name>`` homes): a redirected scope (home override, patched ``_checkpoint_path``,
+    sandbox) degrades to its own file instead of writing the real root -- a default-profile entry
+    used to land in the real ``~/.hermes/processes.json`` that way, and the last-process reset
+    could then empty it.
     """
     from terminal_backends.process_registry import _checkpoint_path  # lazy: 环形导入规避
     from hermes_constants import get_default_hermes_root, named_profile_is_live
+    own = _checkpoint_path()
     if not profile:
-        return _checkpoint_path()
+        return own
     root = get_default_hermes_root()
+    if not _is_install_home(own.parent, root):
+        logger.warning(
+            "Checkpoint entry claims profile %r but this scope's checkpoint (%s) is not a home of "
+            "the install root %s; keeping it in this scope's own checkpoint instead of writing there",
+            profile, own, root)
+        return own
     if profile == "default":
         return root / "processes.json"
     try:
@@ -297,13 +329,13 @@ def checkpoint_path_for_profile(profile: str) -> Path:
         logger.warning(
             "Checkpoint entry claims profile %r that does not resolve; keeping it in this "
             "scope's own checkpoint instead", profile)
-        return _checkpoint_path()
+        return own
     # Native liveness (dir + identity + not tombstoned) is stricter than a bare is_dir():
     # a deleted profile never receives processes.json again, matching its never-revive rule.
     if not named_profile_is_live(home):
         logger.warning(
             "Checkpoint entry claims profile %r whose home is not live (missing or deleted); "
             "keeping it in this scope's own checkpoint instead of creating %s", profile, home)
-        return _checkpoint_path()
+        return own
     return home / "processes.json"
 

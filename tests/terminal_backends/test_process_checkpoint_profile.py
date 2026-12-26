@@ -229,6 +229,42 @@ def test_profile_file_is_reset_once_its_last_process_is_gone():
         assert [e["session_id"] for e in json.loads(ambient.read_text())] == ["p_main"]
 
 
+def test_redirected_scope_never_writes_the_install_root():
+    """A redirected scope (home override / sandbox) must not write the install root.
+
+    ``get_default_hermes_root()`` answers from the environment alone, so a default-profile entry
+    used to bypass the home override and land in the REAL ``~/.hermes/processes.json`` -- and the
+    last-process reset could then empty it.  The root is patched to a sandbox tree here, so a
+    regression writes into that temp tree and never into the developer's home.
+    """
+    from hermes_scope import push_state
+
+    sandbox = Path(tempfile.mkdtemp(prefix="ckpt-override-"))
+    install = sandbox / "install"    # what get_default_hermes_root() answers here
+    override = sandbox / "override"  # the redirected scope (home override)
+    (install / "profiles" / "ops").mkdir(parents=True)
+    (install / "profiles" / "ops" / ".env").write_text("", encoding="utf-8")
+    override.mkdir()
+    patch = _Patch()
+    patch.setattr(hermes_constants, "get_default_hermes_root", lambda: install)
+    token = push_state(home=str(override))
+    try:
+        registry = _Registry([
+            _Session("p_main", "session:agent:main:feishu:dm:x", "agent:main:feishu:dm:x"),
+            _Session("p_ops", "session:agent:ops:feishu:dm:x", "agent:ops:feishu:dm:x"),
+        ])
+        registry._write_checkpoint()
+
+        assert not (install / "processes.json").exists()
+        assert not (install / "profiles" / "ops" / "processes.json").exists()
+        assert {e["session_id"] for e in json.loads(
+            (override / "processes.json").read_text())} == {"p_main", "p_ops"}
+    finally:
+        token.reset()
+        patch.undo()
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
 # ── 自跑（无 pytest 也能用） ───────────────────────────────────────────────────────────────
 def _main() -> int:
     tests = [(n, o) for n, o in sorted(globals().items())
