@@ -5,10 +5,15 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
+import hermes_constants
 from agent.redact import redact_sensitive_text
+from agent.runtime_scope import bind_state, scope_for_profile
 from gateway.systemd_scope import _stop_systemd_unit
+from hermes_cli.active_sessions import _FileLock
+from session_keys import profile_from_session_key
+from utils import atomic_json_write
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -67,7 +72,7 @@ class ProcessCheckpointMixin:
                 # the writes (and the [] resets) outside it, a second thread's snapshot taken
                 # before a process exited could reset the just-written file to [] and silently
                 # drop a live entry.
-                by_path: Dict[Any, List[Dict[str, Any]]] = {}
+                by_path: dict[Any, list[dict[str, Any]]] = {}
                 for entry in entries:
                     path = checkpoint_path_for_profile(profile_from_entry(entry))
                     by_path.setdefault(path, []).append(entry)
@@ -102,15 +107,10 @@ class ProcessCheckpointMixin:
         HERMES_HOME, so a target that is not this scope's own file is merged under ITS home's
         scope -- otherwise every handoff that profile owns is judged foreign to it and deleted
         by the very write meant to preserve it."""
-        from agent.runtime_scope import bind_state, scope_for_profile
-        from hermes_cli.active_sessions import _FileLock
-        from hermes_constants import get_hermes_home
-        from utils import atomic_json_write
-
         path = Path(path)
         token = None
         try:
-            if path.parent != get_hermes_home():
+            if path.parent != hermes_constants.get_hermes_home():
                 # Bind a scope, never the legacy setter (code-health HX016). This merge needs the
                 # target home's PATHS only -- ``adoptable_log`` -> ``output_dir()`` reads the live
                 # home -- so it binds less on purpose: no secret scope and no terminal policy for a
@@ -245,7 +245,7 @@ class ProcessCheckpointMixin:
 
 
 
-def profile_from_entry(entry: Dict[str, Any]) -> str:
+def profile_from_entry(entry: dict[str, Any]) -> str:
     """Owning profile of a checkpoint entry: explicit field -> task_id/session_key -> "" (ambient).
 
     The multiplexed gateway serves every profile from ONE process, so the ambient
@@ -254,15 +254,12 @@ def profile_from_entry(entry: Dict[str, Any]) -> str:
     ``profiles/design/processes.json``).  The spawn-time session profile is the
     truth; the task id is the fallback for entries written before the field existed.
     """
-    from session_keys import profile_from_session_key  # neutral module (no gateway dependency)
-
     v = str(entry.get("profile") or "").strip()
     if v:
         return v
     for key in ("owner_task_id", "task_id", "session_key"):
         raw = str(entry.get(key) or "").strip()
-        if raw.startswith("session:"):  # task ids may carry the lineage prefix
-            raw = raw[len("session:"):]
+        raw = raw.removeprefix("session:")  # task ids may carry the lineage prefix
         # The native parser owns the ``main`` -> ``default`` / ``main~`` -> ``main`` mapping:
         # NEVER return the raw namespace (an invented "main" directory loses the entry).
         profile = profile_from_session_key(raw)
@@ -308,12 +305,11 @@ def checkpoint_path_for_profile(profile: str) -> Path:
     used to land in the real ``~/.hermes/processes.json`` that way, and the last-process reset
     could then empty it.
     """
-    from terminal_backends.process_registry import _checkpoint_path  # lazy: 环形导入规避
-    from hermes_constants import get_default_hermes_root, named_profile_is_live
+    from terminal_backends.process_registry import _checkpoint_path  # health: allow PLC0415 -- process_registry imports this module at module top (real cycle), and callers patch that module attribute per scope
     own = _checkpoint_path()
     if not profile:
         return own
-    root = get_default_hermes_root()
+    root = hermes_constants.get_default_hermes_root()
     if not _is_install_home(own.parent, root):
         logger.warning(
             "Checkpoint entry claims profile %r but this scope's checkpoint (%s) is not a home of "
@@ -323,16 +319,16 @@ def checkpoint_path_for_profile(profile: str) -> Path:
     if profile == "default":
         return root / "processes.json"
     try:
-        from hermes_cli.profiles import get_profile_dir  # validates the id; imports no tools
+        from hermes_cli.profiles import get_profile_dir  # health: allow PLC0415 -- an unimportable profiles module must degrade this one entry here, never at import time (it also validates the id; imports no tools)
         home = get_profile_dir(profile)
     except Exception:
         logger.warning(
             "Checkpoint entry claims profile %r that does not resolve; keeping it in this "
-            "scope's own checkpoint instead", profile)
+            "scope's own checkpoint instead", profile, exc_info=True)
         return own
     # Native liveness (dir + identity + not tombstoned) is stricter than a bare is_dir():
     # a deleted profile never receives processes.json again, matching its never-revive rule.
-    if not named_profile_is_live(home):
+    if not hermes_constants.named_profile_is_live(home):
         logger.warning(
             "Checkpoint entry claims profile %r whose home is not live (missing or deleted); "
             "keeping it in this scope's own checkpoint instead of creating %s", profile, home)

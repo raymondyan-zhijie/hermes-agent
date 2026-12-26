@@ -110,7 +110,7 @@ def test_owner_task_id_is_consulted_before_task_id():
 
 def test_ambient_entry_uses_this_scopes_checkpoint():
     """No owner information -> whoever is writing owns it (CHECKPOINT_PATH stays respected)."""
-    with _env() as (root, ambient):
+    with _env() as (_root, ambient):
         assert profile_from_entry({"session_key": ""}) == ""
         assert checkpoint_path_for_profile("") == ambient
 
@@ -203,7 +203,7 @@ def test_stale_profile_name_does_not_abort_the_other_profiles():
 
 
 def test_two_entries_resolving_to_the_same_file_do_not_clobber_each_other():
-    with _env() as (root, ambient):
+    with _env() as (_root, ambient):
         registry = _Registry([
             _Session("p_ghost", "session:agent:ghost:feishu:dm:x", "agent:ghost:feishu:dm:x"),
             _Session("p_main", "session:agent:main:feishu:dm:x", "agent:main:feishu:dm:x"),
@@ -275,7 +275,7 @@ def _main() -> int:
             fn()
             print(f"  ✅ {name}")
             ok += 1
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             print(f"  ❌ {name}: {type(exc).__name__}: {exc}")
             fail += 1
     print(f"\n通过 {ok} · 失败 {fail}（共 {len(tests)}）")
