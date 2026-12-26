@@ -2223,23 +2223,28 @@ def resolve_external_process_provider_credentials(provider_id: str, *, login: Li
 
 # ── CLI Commands — login / logout ───────────────────────────────────────────────────────────────────
 
-def _update_config_for_provider(*args, **kwargs):
-    from hermes_cli.config import get_config_path
-    from hermes_cli.config_backend import path_write_lock
-    with path_write_lock(get_config_path(), "config"):
-        return _update_config_for_provider_locked(*args, **kwargs)
+def _update_config_for_provider(*args, **kwargs) -> Path:
+    from hermes_cli.config import user_config_edit
+    config_path = get_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    with user_config_edit(config_path) as config:
+        return _update_config_for_provider_locked(*args, config=config, **kwargs)
 
 
 def _update_config_for_provider_locked(
     provider_id: str, inference_base_url: str, default_model: Optional[str] = None,
-    *, clear_default: bool = False) -> Path:
+    *, clear_default: bool = False, config: Optional[dict[str, Any]] = None) -> Path:
     """Update config.yaml and auth.json to reflect the active provider.
 
     *default_model*, when given, is written as ``model.default`` in the same step so the gateway
     (which re-reads config per message) can't pick up the new provider before model selection
     finishes and send an OpenRouter-style ``vendor/model`` name to a direct API. *clear_default*
     removes ``model.default`` in that same write, for a caller that has no model to offer and must
-    not leave the previous provider's model paired with the new host."""
+    not leave the previous provider's model paired with the new host.
+
+    *config* is the mapping ``user_config_edit`` read under the config file lock: the read ->
+    merge -> replace never waits for ``_CONFIG_LOCK`` with that file lock held, so a concurrent
+    ``save_config`` is not starved into a file-lock timeout."""
     config_path = get_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
     require_writable_config(config_path)  # before auth.json, which alone switches the provider
@@ -2248,7 +2253,8 @@ def _update_config_for_provider_locked(
         auth_store["active_provider"] = provider_id
         _save_auth_store(auth_store)
 
-    config = read_raw_config()
+    if config is None:  # direct caller without the edit context
+        config = read_raw_config()
     current_model = config.get("model")
     if isinstance(current_model, dict):
         model_cfg = dict(current_model)
@@ -2305,19 +2311,21 @@ def _logout_default_provider_from_config() -> Optional[str]:
 
 
 def _reset_config_provider() -> Path:
-    from hermes_cli.config import get_config_path
-    from hermes_cli.config_backend import path_write_lock
-    with path_write_lock(get_config_path(), "config"):
-        return _reset_config_provider_locked()
-
-
-def _reset_config_provider_locked() -> Path:
-    """Reset config.yaml provider back to auto after logout."""
+    from hermes_cli.config import user_config_edit
     config_path = get_config_path()
     if not config_exists(config_path):
         return config_path
+    with user_config_edit(config_path) as config:
+        return _reset_config_provider_locked(config)
+
+
+def _reset_config_provider_locked(config: dict[str, Any]) -> Path:
+    """Reset config.yaml provider back to auto after logout.
+
+    *config* is the mapping ``user_config_edit`` read under the config file lock, so the read ->
+    merge -> replace never waits for ``_CONFIG_LOCK`` with that file lock held."""
+    config_path = get_config_path()
     require_readable_config_before_write(config_path)
-    config = read_raw_config()
     if not config:
         return config_path
     model = config.get("model")
