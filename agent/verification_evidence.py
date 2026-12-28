@@ -5,6 +5,7 @@ completion, and never upgrades targeted checks into "repo green"."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -705,6 +706,14 @@ def _insert_evidence(evidence: VerificationEvidence) -> dict[str, Any]:
     return {"id": event_id, **e.__dict__, "created_at": created_at}
 
 
+def _abs_edit_path(raw: Any, cwd: Any) -> str:
+    """Resolve an edited path to an absolute one using the edit-time cwd (issue: relative paths)."""
+    p = str(raw)
+    if not os.path.isabs(p) and cwd is not None:
+        p = os.path.join(str(cwd), p)
+    return os.path.abspath(p)
+
+
 def mark_workspace_edited(
     *, session_id: str | None, cwd: str | Path | None, paths: list[str] | tuple[str, ...] | None = None
 ) -> Optional[dict[str, Any]]:
@@ -717,7 +726,9 @@ def mark_workspace_edited(
 
     sid = str(session_id or "default")
     root = _root_for(facts, cwd)
-    changed_paths = sorted({str(p) for p in (paths or []) if p})
+    # Relative edit paths are relative to the edit-time cwd, not to the project root.
+    # Normalize them here so a stored row is unambiguous (root-relative vs cwd-relative).
+    changed_paths = sorted({_abs_edit_path(p, cwd) for p in (paths or []) if p})
     edited_at = _utc_now()
 
     with _DB_LOCK, _transaction() as conn:

@@ -596,3 +596,25 @@ def test_windows_exe_interpreter_records_ad_hoc_evidence(tmp_path, monkeypatch, 
     )
     win_script = r"C:\Users\me\AppData\Local\Temp\hermes-verify-x.py"
     assert _find_ad_hoc_match(f"{interpreter} {win_script}", tmp_path) == []
+
+
+def test_relative_edit_paths_are_stored_absolute_against_edit_cwd(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    _python_project(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mark_workspace_edited(session_id="s-rel", cwd=ws, paths=["a.py", "../escape.py"])
+
+    status = verification_status(session_id="s-rel", cwd=tmp_path)
+    assert status["status"] == "unverified"
+    assert status["changed_paths"] == sorted([str(ws / "a.py"), str(tmp_path / "escape.py")])
+
+
+def test_dot_cwd_relative_path_is_stored_absolute(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    _python_project(tmp_path)
+    mark_workspace_edited(session_id="s-dot", cwd=".", paths=["a.py"])
+
+    status = verification_status(session_id="s-dot", cwd=tmp_path)
+    assert status["status"] == "unverified"
+    assert status["changed_paths"] == [str(tmp_path / "a.py")]
