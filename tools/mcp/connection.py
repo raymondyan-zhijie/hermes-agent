@@ -1348,17 +1348,33 @@ class MCPServerTask:
         self._register_discovered_tools_if_needed()
 
     def _register_discovered_tools_if_needed(self) -> None:
+        from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
+
         with _store.lock:
             owned = [key for key, live in _store.servers.items() if live is self]
-        if self._registered_tool_names:
+        # Trust `_registered_tool_names` only when every tracked name is still present under our
+        # toolset in this connection's own registry slot; otherwise re-register (self-heal).
+        toolset_name = f"mcp-{self.name}"
+        reg_scopes = [_models._server_registry_scope(key) for key in owned] or [_models._mcp_registry_scope()]
+        still_registered = bool(self._registered_tool_names) and all(
+            (entry := registry.snapshot_registration(name, scope=reg_scope)) is not None
+            and entry.toolset == toolset_name
+            for reg_scope in reg_scopes
+            for name in self._registered_tool_names
+        )
+        if self._registered_tool_names and still_registered:
             self._parked_tool_names.clear()
             for key in owned:
                 _registration._record_tool_trust_metadata(self.name, self._config, self._tools, key)
             return
         if not owned and not self._ready.is_set():
             return
+        healed_gap = bool(self._registered_tool_names)
         self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
         self._parked_tool_names.clear()
+        if healed_gap:
+            logger.info("MCP server '%s': re-registered %d tool(s) after registry gap",
+                        self.name, len(self._registered_tool_names))
         with _store.lock:
             for key in owned:
                 if _store.servers.get(key) is self:

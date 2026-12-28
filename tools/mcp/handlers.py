@@ -1538,8 +1538,54 @@ def check_adopter_pre_wake_grant(key: Any, name: str, server: Any, scope: str) -
         return "allow"
 
 
+def _repave_missing_lazy_from_cache(configs: dict, scope: Optional[str]) -> int:
+    """Re-pave profile-owned lazy cache tools that vanished from their registry slot.
+
+    An out-of-band registry removal can leave `lazy_configs` / `lazy_tool_names` populated while the
+    registry slot is empty. That hides the key from `_select_new_servers` and leaves reconcile's
+    `added` empty. Re-register directly from the valid schema cache (no spawn, no ledger drop) via
+    `_register_from_cache_sync`; healthy keys and live-connected keys are untouched.
+    """
+    from tools.mcp.schema import config_fingerprint, get_cached_entry
+
+    if not configs or _models._is_session_tool_scope(scope):
+        return 0
+    with _store.lock:
+        keys = [key for key in _store.lazy_configs
+                if _key_scope(key) == scope and _key_name(key) in configs]
+    healed = 0
+    for key in keys:
+        name = _key_name(key)
+        reg_scope = _key_scope(key)
+        with _store.lock:
+            srv = _store.servers.get(key)
+            if srv is not None and getattr(srv, "session", None) is not None:
+                continue
+            tracked = list(_store.lazy_tool_names.get(key) or ())
+        if tracked and all(
+            (entry := registry.snapshot_registration(n, scope=reg_scope)) is not None
+            and entry.toolset == f"mcp-{name}"
+            for n in tracked
+        ):
+            continue
+        cfg = configs.get(name)
+        if (not isinstance(cfg, dict) or not mcp_server_enabled(cfg)
+                or not _parse_boolish(cfg.get("lazy", False), default=False)):
+            continue
+        entry = get_cached_entry(name, config_fingerprint(cfg))
+        if not entry:
+            continue
+        names = _register_from_cache_sync(name, cfg, entry)
+        if names:
+            healed += 1
+            logger.info("MCP server '%s' (lazy): re-registered %d tool(s) from schema cache after registry gap",
+                        name, len(names))
+    return healed
+
+
 def reconcile_adopter_utilities(servers: dict, scope: str | None) -> None:
     """Utility switches belong to the borrower, not the shared connection's route."""
+    _repave_missing_lazy_from_cache(servers, scope)
     if scope is None:
         return
     with _store.lock:
@@ -1698,18 +1744,28 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             name = _key_name(key)
             if name not in judged:
                 continue
-            server = _store.servers.get(key)
             config = judged[name]
+            if config is None or not mcp_server_enabled(config):
+                stale.append(key)
+                continue
+            own = _server_key(name, scope, current=False)
+            if (own in _store.lazy_configs or own in _store.connecting or own in _store.servers
+                    or (key in _store.servers and _store.scope_keys.get(key, _key_scope(key)) == scope)):
+                # Profile-owned lazy cache entry, in-flight connect or own live/recycled server: this
+                # overlay is not a borrowed adopter entry. Idle recycle (`session is None`) keeps the
+                # directory; reconcile owns config removal/teardown of own connections.
+                continue
+            server = _store.servers.get(key)
             cross_profile = _key_scope(key) != scope
-            if (config is None or not mcp_server_enabled(config) or server is None
-                    or getattr(server, "session", None) is None
-                    or not _same_server_route(server, config, cross_profile=cross_profile,
-                                              resolved_identity=resolved_ids.get(name))):
+            if (server is None
+                    or (cross_profile and not _same_server_route(server, config, cross_profile=True,
+                                                                 resolved_identity=resolved_ids.get(name)))):
                 stale.append(key)
             elif cross_profile:
                 _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
     for key in stale:
         _remove_server_scope(key, scope)
+    _repave_missing_lazy_from_cache(judged, scope)
 
     registered_servers = 0
     for name, config in servers.items():
