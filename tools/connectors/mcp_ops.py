@@ -328,6 +328,23 @@ def _normalize_mcp_state(row: Mapping[str, Any], raw_cfg: Optional[Mapping[str, 
         # A literal header has nothing in .env for authorize to replace: the fix is editing config.yaml.
         literal_headers = bool(raw_cfg and raw_cfg.get("headers")) and not _rotatable_env_refs(raw_cfg or {})
         return "needs_auth", None if literal_headers else "authorize"
+    lifecycle = row.get("lifecycle_state")
+    if isinstance(lifecycle, str) and lifecycle:
+        if lifecycle in ("live", "idle_lazy", "lazy_unspawned"):
+            return "connected", None
+        if lifecycle == "permanent_error":
+            return "error", None
+        if lifecycle == "needs_auth":
+            return "needs_auth", "authorize"
+        if lifecycle == "disabled":
+            return "disabled", "enable"
+        if lifecycle == "failed":
+            if row.get("error"):
+                return "error", "authorize" if row.get("transport") == "http" else None
+            return "not_connected", None
+        if lifecycle in ("connecting", "reconnecting", "unstarted"):
+            return "not_connected", None
+        # Unknown lifecycle_state values fall back to legacy normalization below.
     if row.get("connected") or row.get("status") == "lazy":
         return "connected", None
     if row.get("error"):
@@ -335,8 +352,26 @@ def _normalize_mcp_state(row: Mapping[str, Any], raw_cfg: Optional[Mapping[str, 
     return "not_connected", None
 
 
+_LIFECYCLE_PASSTHROUGH_KEYS = (
+    "lifecycle_state", "state_reason", "lazy", "reconnectable", "auto_wakes_on_call",
+    "live_session", "live_tool_count", "registered_tool_count", "recycle_reason",
+    "last_recycled_at", "idle_since", "idle_seconds",
+)
+
+
+def _cached_tool_count_for_row(name: str, cfg: Mapping[str, Any]) -> Optional[int]:
+    try:
+        from tools.mcp.schema import config_fingerprint, get_cached_entry, tools_from_cache_entry
+        if not isinstance(cfg, dict) or not cfg:
+            return None
+        cached = get_cached_entry(name, config_fingerprint(cfg))
+        return len(tools_from_cache_entry(cached)) if cached else None
+    except Exception:
+        return None
+
+
 def build_mcp_status_rows(names: Sequence[str], flt: StatusFilter) -> list[dict[str, Any]]:
-    from tools.mcp.manager import get_mcp_status  # health: allow PLC0415 -- avoid connectors<->mcp startup import
+    from tools.mcp.manager import _resolve_server_lazy, get_mcp_status  # health: allow PLC0415 -- avoid connectors<->mcp startup import
 
     configured = {k: v for k, v in _get_mcp_servers().items() if isinstance(v, dict)}
     raw_servers = read_raw_config_readonly().get("mcp_servers")
@@ -353,13 +388,35 @@ def build_mcp_status_rows(names: Sequence[str], flt: StatusFilter) -> list[dict[
             continue
         if flt.query and not status_query_matches(flt.query, name, str(row.get("transport", ""))):
             continue
+        lifecycle = row.get("lifecycle_state")
         tools = row.get("tools")
         tool_count = len(tools) if isinstance(tools, list) else (tools if isinstance(tools, int) and not isinstance(tools, bool) else int(row.get("tool_count") or 0))
+        if lifecycle == "idle_lazy" and isinstance(row.get("registered_tool_count"), int):
+            tool_count = int(row["registered_tool_count"])
         entry: dict[str, Any] = {"name": name, "kind": "mcp", "transport": row.get("transport") or "unknown", "state": state, "tool_count": tool_count}
+        for key in _LIFECYCLE_PASSTHROUGH_KEYS:
+            if key in row:
+                entry[key] = row[key]
         if next_action:
             entry["next_action"] = next_action
         if row.get("error"):
             entry["error"] = str(row["error"])
+        elif lifecycle == "permanent_error":
+            entry["error"] = str(row.get("state_reason") or "permanent MCP error")
+        if lifecycle in ("idle_lazy", "lazy_unspawned"):
+            entry["cached_tool_count"] = _cached_tool_count_for_row(name, configured.get(name) or {})
+            if state == "connected":
+                entry["call_hint"] = (
+                    f"Call an mcp__{name}__* tool directly to wake and reconnect; do not treat idle_lazy as disconnected."
+                    if lifecycle == "idle_lazy" else
+                    f"Call an mcp__{name}__* tool directly to start this lazy server on demand."
+                )
+        elif state == "not_connected" and not row.get("error"):
+            cfg_for_lazy = configured.get(name)
+            if isinstance(cfg_for_lazy, dict) and _resolve_server_lazy(name, cfg_for_lazy):
+                entry["lifecycle_hint"] = (
+                    "configured lazy=true; idle-recycled or not-yet-spawned lazy servers reconnect on tool call; status never connects"
+                )
         out.append(entry)
     return out
 

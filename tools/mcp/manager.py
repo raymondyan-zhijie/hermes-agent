@@ -832,6 +832,99 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return bool(server_name and _caller_policy_key(server_name) in _store.parallel_safe)
 
 
+def _lifecycle_fields_for_row(
+    name: str,
+    cfg: dict,
+    *,
+    server,
+    enabled: bool,
+    status: str,
+    live: bool,
+    connect_error=None,
+    in_connecting: bool = False,
+    lazy_tool_count: int = 0,
+    now_monotonic: Optional[float] = None,
+) -> dict:
+    """Pure derivation of orthogonal lifecycle metadata (never connects, never mutates cfg/server).
+
+    Additive fields only: callers must keep the legacy ``status``/``connected``/``tools`` values untouched
+    for banner/TUI/picker consumers. ``lifecycle_state`` is a closed 10-value vocabulary distinct from the
+    5-value ``manage_connections`` state enum.
+    """
+    lazy_flag = bool(_resolve_server_lazy(name, cfg or {}))
+    live_session = bool(live and server is not None)
+    if server is not None and hasattr(server, "_registered_tool_names"):
+        registered = len(getattr(server, "_registered_tool_names") or ())
+    elif server is not None and hasattr(server, "_tools"):
+        registered = len(getattr(server, "_tools") or ())
+    else:
+        registered = 0
+    registered_tool_count = int(lazy_tool_count or 0) if (server is None and status == "lazy") else registered
+    live_tool_count = registered_tool_count if live_session else 0
+    last_recycled_at = getattr(server, "_last_recycled_at", None) if server is not None else None
+    recycle_reason = getattr(server, "_recycled_reason", None) if server is not None else None
+    park_reason = getattr(server, "_park_reason", None) if server is not None else None
+    park_quiet = bool(server is not None and getattr(server, "_park_quiet", False) is True)
+    auth_parked = bool(
+        server is not None and not live_session
+        and (getattr(server, "_auth_park", None) is not None
+             or getattr(server, "_header_auth_park", None) is not None)
+    )
+    in_attempt = bool(in_connecting or (server is not None and getattr(server, "_in_connect_attempt", False)))
+    ever_connected = bool(server is not None and getattr(server, "_ever_connected", False))
+
+    fields = {
+        "lazy": lazy_flag,
+        "live_session": live_session,
+        "live_tool_count": live_tool_count,
+        "registered_tool_count": registered_tool_count,
+        "recycle_reason": recycle_reason,
+        "last_recycled_at": last_recycled_at,
+        "idle_since": None,
+    }
+
+    def finish(lc, reason, reconnectable, auto_wakes, recycle=None, last_at=last_recycled_at):
+        fields.update(
+            lifecycle_state=lc, state_reason=reason, reconnectable=reconnectable,
+            auto_wakes_on_call=auto_wakes, recycle_reason=recycle, last_recycled_at=last_at,
+        )
+        if lc == "idle_lazy":
+            fields["idle_since"] = last_recycled_at
+            ref_now = time.monotonic() if now_monotonic is None else now_monotonic
+            last_call = getattr(server, "_last_tool_call_at", ref_now)
+            fields["idle_seconds"] = round(max(0.0, ref_now - float(last_call)), 3)
+        return fields
+
+    if not enabled:
+        return finish("disabled", "server_disabled_in_config", False, False)
+    if auth_parked:
+        return finish("needs_auth", "auth_required", False, False)
+    if live_session:
+        return finish("live", "session_live", True, False)
+    if recycle_reason is not None:
+        if in_attempt:
+            return finish("reconnecting", "lazy_wake_reconnecting", True, True, recycle=recycle_reason)
+        return finish(
+            "idle_lazy",
+            "stdio session idle-recycled; registered tools stay callable and reconnect on next call",
+            True, True, recycle=recycle_reason,
+        )
+    if status == "lazy":
+        return finish("lazy_unspawned", "lazy_server_not_yet_spawned", True, True)
+    if in_attempt:
+        return finish("connecting", "initial_connect_in_progress", True, False)
+    if (isinstance(park_reason, str) and "permanent" in park_reason.lower()) or park_quiet:
+        reason = "parked_quiet_single_instance_conflict" if park_quiet and not (isinstance(park_reason, str) and "permanent" in park_reason.lower()) else "permanent_park"
+        return finish("permanent_error", reason, False, False)
+    if connect_error:
+        return finish("failed", "connect_failed_with_error", True, lazy_flag)
+    if park_reason:
+        return finish("failed", "parked_transient_error", True, lazy_flag)
+    if ever_connected:
+        return finish("reconnecting", "session_lost_reconnect_backoff", True, lazy_flag)
+    return finish("unstarted", "configured_not_started", False, False)
+
+
 def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runtime: bool = True) -> list[dict]:
     """Per-server status dicts for banner/TUI: name, transport, tools, connected, disabled,
     status (connected / disabled / connecting / failed / lazy / configured) and error for failed.
@@ -883,6 +976,11 @@ def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runt
         entry["needs_auth"] = bool(server is not None and not live and server._auth_park is not None)
         if server is not None and not live and server._header_auth_park is not None:
             entry["credentials_rejected"] = True
+        entry.update(_lifecycle_fields_for_row(
+            name, cfg, server=server, enabled=enabled, status=status, live=live,
+            connect_error=connect_errors.get(name) if name in connect_errors else None,
+            in_connecting=name in connecting, lazy_tool_count=lazy_tools.get(name, 0),
+        ))
         result.append(entry)
     return result
 

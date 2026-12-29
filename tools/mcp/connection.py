@@ -174,6 +174,7 @@ class MCPServerTask:
         self._pending_call_callbacks: tuple = ()
         self._lifecycle_started_at = self._last_tool_call_at = time.monotonic()
         self._idle_timeout_seconds = self._max_lifetime_seconds = self._recycled_reason = None
+        self._last_recycled_at: Optional[float] = None
         self.initialize_result: Optional[Any] = None
         # SEP-2549 cache hints from the last tools/list (ttl_ms, cache_scope).
         self._list_cache_meta: dict = {}
@@ -217,6 +218,7 @@ class MCPServerTask:
 
     def _mark_stdio_recycled(self, reason: str) -> None:
         self._recycled_reason = reason
+        self._last_recycled_at = time.time()
         self._advance_generation()
         self.session = None
 

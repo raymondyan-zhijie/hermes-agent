@@ -107,7 +107,11 @@ def _unified_status(
         payload.setdefault(
             "hint",
             "Use action 'install' with url or command to add a plain MCP server, "
-            "'enable'/'disable'/'remove' to manage configured ones, or 'authorize' for OAuth.",
+            "'enable'/'disable'/'remove' to manage configured ones, or 'authorize' for OAuth. "
+            "MCP status reads cached runtime state and never connects: state=connected means callable "
+            "(including lazy servers that auto-reconnect on first call); check live_session and lifecycle_state "
+            "for physical transport state, and verify an apparent not_connected lazy server with one cheap "
+            "read-only tool call before declaring it unavailable.",
         )
 
     return json.dumps(payload, ensure_ascii=False)
@@ -171,7 +175,9 @@ MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
     "description": (
         "Connect the user's app accounts and install MCP servers. " + MANAGE_CONNECTIONS_GUIDANCE + " "
         "Action 'status' inspects hosted connectors (Nous Portal) and plain MCP servers (every install; cached; "
-        "supports kind/state/query). "
+        "supports kind/state/query). status reads cached runtime state only and never connects: MCP state=connected "
+        "means callable (including lazy servers that auto-reconnect on call; see live_session and lifecycle_state), "
+        "so verify an apparent not_connected lazy server with one cheap read-only tool call before treating it as broken. "
         "Hosted actions: display, connect, reconnect, rename (disconnecting is portal/desktop-only). "
         "Plain MCP actions (require mcp:true): install (add/update HTTP/OAuth or stdio server; pass url or "
         "command/args/cwd/headers/env/env_keys/auth; list secrets in env_keys and reference ${VAR} — never raw "
