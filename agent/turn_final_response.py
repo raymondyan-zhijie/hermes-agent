@@ -427,6 +427,13 @@ def finish_text_response(
         final_response = None
         return _verdict("continue")
 
+    # A stop gate may have replaced the candidate with a different final answer.
+    # Restore its MEDIA before the transcript is written; the finalizer repeats this
+    # merge after output hooks in case a transform removed the directives.
+    from agent.turn_stop_gates import merge_pending_verification_media
+    _media_final_before_merge = final_response
+    final_response = merge_pending_verification_media(agent, final_response)
+
     # Plugins rewrite the reply BEFORE it is appended and flushed: SQLite treats a non-blank
     # assistant row as settled, so a transform after this write would reach the user but never
     # the stored/replayed transcript (#44239). finalize_turn reads the recorded outcome; like
@@ -443,6 +450,15 @@ def finish_text_response(
         else:
             final_msg["content"] = final_response
     publish_held_final_row(agent, final_msg, final_response, _joined)
+    # Only a real MEDIA merge may rewrite storage here; ordinary replies keep the
+    # existing persistence path. Use the same redaction boundary as normal storage.
+    if final_response != _media_final_before_merge and isinstance(final_response, str):
+        from agent.turn_stop_gates import media_response_for_storage
+        stored_response = media_response_for_storage(agent, final_response)
+        if _promoted:
+            final_msg["api_content"] = stored_response
+        else:
+            final_msg["content"] = stored_response
 
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps

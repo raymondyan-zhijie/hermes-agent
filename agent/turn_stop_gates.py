@@ -93,6 +93,102 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
         return None
 
 
+def remember_verification_media(agent, response: Any) -> None:
+    """Keep MEDIA from a response that a stop gate turns into interim text.
+
+    Interim delivery is deliberately text-only: uploading here would race the final
+    response and could double-send. The normal final merge below is idempotent.
+    """
+    if not isinstance(response, str) or not response:
+        return
+    try:
+        from gateway.platforms.base import BasePlatformAdapter
+        media, _ = BasePlatformAdapter.extract_media(response)
+    except Exception:
+        logger.debug("verification media extraction failed", exc_info=True)
+        return
+    if not media:
+        return
+    # The newest candidate that actually carried media is the best fallback.
+    # A later text-only verification summary must not erase it; a later media
+    # candidate supersedes earlier ones instead of resurrecting abandoned files.
+    agent._pending_verification_media = list(media)
+    agent._pending_verification_media_turn_id = getattr(agent, "_current_turn_id", None)
+    flags = set()
+    if "[[audio_as_voice]]" in response:
+        flags.add("[[audio_as_voice]]")
+    if "[[as_document]]" in response:
+        flags.add("[[as_document]]")
+    agent._pending_verification_media_flags = flags
+
+
+def merge_pending_verification_media(agent, final_response: Any) -> Any:
+    """Restore attachments withheld by a stop gate without overriding a final's media."""
+    pending = list(getattr(agent, "_pending_verification_media", None) or [])
+    if pending and getattr(agent, "_pending_verification_media_turn_id", None) != getattr(agent, "_current_turn_id", None):
+        clear_pending_verification_media(agent)
+        return final_response
+    if final_response is None or not pending:
+        return final_response
+    if not isinstance(final_response, str) or not final_response.strip():
+        # Empty, failed, structured, and non-text replies must not become media-only.
+        return final_response
+    try:
+        from gateway.platforms.base import BasePlatformAdapter, _terminal_sentinel_start
+        existing, _ = BasePlatformAdapter.extract_media(final_response)
+        sentinel_start = _terminal_sentinel_start(final_response)
+        if sentinel_start >= 0:
+            final_response = final_response[:sentinel_start].rstrip()
+            if not final_response:
+                return final_response
+        existing_paths = {path for path, _ in existing}
+    except Exception:
+        # The extractor is also the authority for protected code/JSON spans. If it
+        # is unavailable, prefer a visible duplicate tag over certain attachment loss.
+        logger.debug("final verification media extraction failed", exc_info=True)
+        existing_paths = set()
+    # A final that already contains MEDIA is authoritative. In particular, a
+    # path-rewriting output hook must not cause both old and new files to be sent.
+    additions = [] if existing_paths else list(pending)
+    flags = set(getattr(agent, "_pending_verification_media_flags", None) or [])
+    missing_flags = [flag for flag in ("[[audio_as_voice]]", "[[as_document]]")
+                     if flag in flags and flag not in final_response]
+    if not additions and not missing_flags:
+        return final_response
+    suffix = "".join(flag + "\n" for flag in missing_flags)
+    suffix += "\n".join(f"MEDIA:{path}" for path, _ in additions)
+    return (final_response.rstrip() + "\n\n" + suffix).strip() if final_response.strip() else suffix
+
+
+def clear_pending_verification_media(agent) -> None:
+    agent._pending_verification_media = []
+    agent._pending_verification_media_flags = set()
+    agent._pending_verification_media_turn_id = None
+
+
+def media_response_for_storage(agent, response: str) -> str:
+    """Apply the ordinary assistant storage boundary to a MEDIA-merged reply."""
+    from types import SimpleNamespace
+    from agent.chat_completion_helpers import _assistant_content_for_storage
+    return _assistant_content_for_storage(agent, SimpleNamespace(content=response))
+
+
+def sync_media_transcript_row(agent, tail, final_response) -> bool:
+    """Update only the row field that holds this assistant's visible/sidecar text."""
+    if not isinstance(tail, dict) or tail.get("role") != "assistant":
+        return False
+    if tail.get("content") == final_response:
+        return False
+    stored = media_response_for_storage(agent, final_response)
+    promoted_or_sidecar = not tail.get("content") and tail.get("api_content") is not None
+    hidden = tail.get("display_kind") == "hidden"
+    if promoted_or_sidecar or hidden:
+        tail["api_content"] = stored
+    else:
+        tail["content"] = stored
+    return True
+
+
 _MAX_LSP_TURN_END_NOTES = 3
 
 
@@ -142,6 +238,8 @@ def apply_stop_gates(
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them
     there)."""
+
+    remember_verification_media(agent, final_response)
 
     def _continue(nudge: str, flag: str) -> StopGateVerdict:
         """Append the synthetic nudge row and hand the turn back to the loop."""

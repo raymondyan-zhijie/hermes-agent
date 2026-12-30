@@ -853,6 +853,26 @@ def finalize_turn(
         from agent.prompt_suggestion import score_previous_offer
         score_previous_offer(agent, messages)
 
+    # Output hooks may rewrite or remove MEDIA. Restore before observers and the
+    # gateway see the final, then clear so a later turn cannot resend these files.
+    from agent.turn_stop_gates import (
+        clear_pending_verification_media,
+        merge_pending_verification_media,
+        sync_media_transcript_row,
+    )
+    _media_final_before_merge = final_response
+    final_response = merge_pending_verification_media(agent, final_response)
+    if final_response != _media_final_before_merge and final_response is not None:
+        _tail = messages[-1] if messages else None
+        if sync_media_transcript_row(agent, _tail, final_response):
+            _tail.pop(_DB_PERSISTED_MARKER, None)
+            agent._db_flush_scan_prefix = None
+            try:
+                agent._flush_messages_to_session_db(messages, conversation_history)
+            except Exception:
+                logger.warning("final MEDIA transcript sync failed", exc_info=True)
+    clear_pending_verification_media(agent)
+
     # Context engine observation hook: the turn finished with the finalized transcript.
     # Fail-open. ``_last_turn_usage`` is the last response's canonical usage dict, or
     # ``None`` on turns that never reached a provider response — by contract.
