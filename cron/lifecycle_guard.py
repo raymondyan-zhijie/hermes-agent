@@ -1326,6 +1326,9 @@ def _collect_heredoc_written_scripts(
     return written
 
 
+_MENTION_DATA_SUFFIXES = frozenset({".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf"})
+
+
 def _walk_candidates(
     command: str, walk_command: str, cwd: Optional[str], executed: bool, soft: bool,
 ) -> list[tuple[Path, bool, bool, bool]]:
@@ -1337,7 +1340,13 @@ def _walk_candidates(
     ]
     if walk_command != command:
         candidates += [
-            (path, False, by_shell, False) for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd)
+            (path, False, by_shell, False)
+            for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd)
+            # Pure data/config files named inside a masked non-shell body (e.g. open('settings.yaml'))
+            # are read as data, not executed as scripts: scanning their prose (such as saved approval
+            # rule descriptions) as shell commands causes false blocks. Explicit shell runs
+            # (`bash file.yaml`, by_shell=True) and executed-view candidates stay scanned above.
+            if by_shell or path.suffix.lower() not in _MENTION_DATA_SUFFIXES
         ]
     return candidates
 

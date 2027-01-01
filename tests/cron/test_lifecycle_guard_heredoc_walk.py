@@ -181,3 +181,57 @@ def test_unscannable_own_cron_script_raises_named_refusal(tmp_path, shape):
     message = str(excinfo.value)
     assert "could not scan" in message and str(script) in message
     assert "contains a gateway lifecycle command" not in message
+
+
+
+def test_yaml_config_mention_in_python_heredoc_not_scanned_as_script(tmp_path):
+    y = tmp_path / "sample_settings.yaml"
+    lines = [
+        "command_allowlist:",
+        "  - kill hermes/gateway process (self-termination)",
+        "  - stop/restart hermes gateway (kills running agents)",
+        "providers:",
+        "  gemini: {}",
+    ]
+    y.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    command = (
+        "python3 - <<'PY'\n"
+        "import yaml\n"
+        f"c = yaml.safe_load(open({str(y)!r}))\n"
+        "print(list(c))\n"
+        "PY\n"
+        "hermes config get providers.gemini"
+    )
+    assert guard(command, cwd=str(tmp_path)) is False
+
+
+def test_json_data_mention_in_python_heredoc_not_scanned_as_script(tmp_path):
+    j = tmp_path / "notes.json"
+    j.write_text('{"note": "kill hermes/gateway process"}\n', encoding="utf-8")
+    command = (
+        "python3 - <<'PY'\n"
+        "import json\n"
+        f"d = json.load(open({str(j)!r}))\n"
+        "print(d)\n"
+        "PY"
+    )
+    assert guard(command, cwd=str(tmp_path)) is False
+
+
+def test_executed_script_still_blocked_even_if_non_sh_suffix(tmp_path):
+    s = tmp_path / "run_jobs.yaml"
+    s.write_text("#!/bin/bash\nsystemctl restart hermes-gateway\n", encoding="utf-8")
+    command = f"bash {str(s)!r}"
+    assert guard(command, cwd=str(tmp_path)) is True
+
+
+def test_direct_subprocess_restart_in_python_heredoc_still_blocked(tmp_path):
+    command = (
+        "python3 - <<'PY'\n"
+        "import subprocess\n"
+        f"subprocess.run(['systemctl', 'restart', 'hermes-gateway'])\n"
+        "PY"
+    )
+    assert guard(command, cwd=str(tmp_path)) is True
+
+
